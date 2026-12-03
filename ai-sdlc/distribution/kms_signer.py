@@ -18,7 +18,7 @@ from pathlib import Path
 import yaml
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, utils
 
 CANONICAL_PREFIX = b"agent-registry-skill-v1\x00"
 
@@ -77,19 +77,19 @@ def sign_zip_bytes(zip_bytes: bytes, private_key_pem: bytes) -> str:
     if not isinstance(priv, ec.EllipticCurvePrivateKey):
         raise TypeError("Expected an EllipticCurvePrivateKey (ECDSA P-256)")
     digest = compute_canonical_zip_digest(zip_bytes)
-    sig = priv.sign(digest, ec.ECDSA(hashes.SHA256()))
+    sig = priv.sign(digest, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
     return base64.b64encode(sig).decode("ascii")
 
 
 def verify_zip_signature(zip_bytes: bytes, signature_b64: str, public_key_pem: bytes) -> bool:
-    """Verify base64 ECDSA P-256 signature against canonical ZIP payload."""
+    """Verify base64 ECDSA P-256 signature against canonical ZIP payload (Cloud KMS prehashed SHA-256)."""
     try:
         pub = serialization.load_pem_public_key(public_key_pem)
         if not isinstance(pub, ec.EllipticCurvePublicKey):
             return False
         digest = compute_canonical_zip_digest(zip_bytes)
         sig = base64.b64decode(signature_b64.encode("ascii"), validate=True)
-        pub.verify(sig, digest, ec.ECDSA(hashes.SHA256()))
+        pub.verify(sig, digest, ec.ECDSA(utils.Prehashed(hashes.SHA256())))
         return True
     except (InvalidSignature, ValueError, TypeError, zipfile.BadZipFile, zlib.error):
         return False
