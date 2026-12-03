@@ -73,29 +73,34 @@ gcloud run services proxy "${MW_SERVICE}" \
 ```
 *(Alternatively, for IDEs/CI pipelines that inject `Authorization: Bearer $(gcloud auth print-identity-token --audiences="${LIVE_MW_URL}")` directly, pass `--mcp-url "${LIVE_MW_URL}/mcp"`.)*
 
-### Step 3 — Run 1-Command Atomic IDE Hydration (`wire-ide.sh`)
-Run `wire-ide.sh` against any customer Git repository to atomically install the Lean Core Rules (`_agents/rules/`), 10 Consolidated Skills (`_agents/skills/`), non-bypassable Fail-Closed `PreToolUse` Hooks (`.ai-sdlc/hooks/policy_guard.py`), and the Unified MCP config **without overwriting existing user MCP servers**:
+### Step 3 — Run 1-Command Atomic IDE Hydration & Lifecycle (`wire-ide.sh`)
+`scripts/wire-ide.sh` atomically installs the Lean Core Rules (`_agents/rules/`), 10 Consolidated Skills (`_agents/skills/`), non-destructive `AGENTS.md` managed block (`<!-- BEGIN AI-SDLC MANAGED -->`), Fail-Closed `PreToolUse` Hooks (`.ai-sdlc/hooks/policy_guard.py`) **auto-registered into each IDE's hook config**, and the Unified MCP endpoint **without overwriting existing user MCP servers, hooks, or instructions**:
 
 ```bash
-# Wire ALL 4 supported IDEs at once (recommended with local authenticated proxy):
-./scripts/wire-ide.sh \
-  --ide all \
-  --target-dir /path/to/your-project-repo \
-  --mcp-url "http://127.0.0.1:8080/mcp"
+# Option A (Zero Per-Repo Toil): Install ONCE globally for your workstation (--scope user)
+# Auto-discovers your live Cloud Run URL from ide-wiring.json + gcloud AND verifies auth + /health + tools/list!
+./scripts/wire-ide.sh --scope user --ide all --env nonprod --verify
 
-# Or wire a single IDE directly to the Cloud Run HTTPS URL:
-./scripts/wire-ide.sh \
-  --ide antigravity \
-  --target-dir /path/to/your-project-repo \
-  --mcp-url "${LIVE_MW_URL}/mcp"
+# Option B (Team Repo Template): Wire a specific repository using local gcloud proxy + verify
+./scripts/wire-ide.sh --scope repo --target-dir /path/to/your-project-repo --ide all --use-proxy --verify
+
+# Option C (No Toolkit Clone Required): Pull & Cloud KMS P-256 verify skill ZIPs directly from the hub
+./scripts/wire-ide.sh --scope repo --target-dir /path/to/your-project-repo --env nonprod \
+  --from-hub --kms-public-key /path/to/kms-p256-pub.pem --verify
+
+# Upgrade (re-hydrate + cleanly prune retired managed skills while keeping user skills)
+./scripts/wire-ide.sh --scope user --ide all --env nonprod --upgrade
+
+# Uninstall (reversibly removes ONLY toolkit-managed MCP keys, hooks, skills & AGENTS.md block)
+./scripts/wire-ide.sh --scope user --uninstall
 ```
 
-| IDE | Managed MCP Config File (Non-Destructive Merge) | Rules, Skills & Hooks Hydrated |
+| IDE | Repo MCP & Hook Configs (`--scope repo`) | Global Workstation Configs (`--scope user`) |
 | :--- | :--- | :--- |
-| **Google Antigravity** | `.antigravity/mcp_config.json` | `_agents/` + `.ai-sdlc/hooks/` + `.sync-manifest.json` |
-| **Claude Code** | `.mcp.json` | `_agents/` + `.ai-sdlc/hooks/` + `.sync-manifest.json` |
-| **VS Code / GitHub Copilot** | `.vscode/mcp.json` | `_agents/` + `.ai-sdlc/hooks/` + `.sync-manifest.json` |
-| **OpenAI Codex** | `.codex/mcp_config.json` | `_agents/` + `.ai-sdlc/hooks/` + `.sync-manifest.json` |
+| **Google Antigravity** | `.antigravity/mcp_config.json` + `.antigravity/hooks.json` | `~/.gemini/antigravity/mcp_config.json` + `hooks.json` |
+| **Claude Code** | `.mcp.json` + `.claude/settings.json` (`hooks.PreToolUse`) | `~/.claude.json` + `~/.claude/settings.json` |
+| **VS Code / GitHub Copilot** | `.vscode/mcp.json` + `.vscode/ai-sdlc-hooks.json` | `~/.config/Code/User/mcp.json` + `ai-sdlc-hooks.json` |
+| **OpenAI Codex** | `.codex/mcp_config.json` + `.codex/hooks.json` | `~/.codex/mcp_config.json` + `hooks.json` |
 
 ### Step 4 — Verify Live Connectivity From Your Workstation
 ```bash

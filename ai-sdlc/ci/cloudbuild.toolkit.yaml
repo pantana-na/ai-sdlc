@@ -195,9 +195,21 @@ steps:
       - |
         fetch_oidc_token() {
           local aud="$$1"
-          curl -fsS -H "Metadata-Flavor: Google" \
-            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience=$${aud}" \
-            2>/dev/null || gcloud auth print-identity-token --audiences="$${aud}"
+          local sa_email
+          sa_email="$$(curl -fsS -H "Metadata-Flavor: Google" \
+            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email" 2>/dev/null || true)"
+          local access_token
+          access_token="$$(gcloud auth print-access-token 2>/dev/null || true)"
+          if [[ -n "$${sa_email}" && -n "$${access_token}" ]]; then
+            curl -fsS -X POST \
+              -H "Authorization: Bearer $${access_token}" \
+              -H "Content-Type: application/json" \
+              -d "{\"audience\":\"$${aud}\",\"includeEmail\":true}" \
+              "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/$${sa_email}:generateIdToken" \
+              | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+          else
+            gcloud auth print-identity-token --audiences="$${aud}"
+          fi
         }
         MW_URL="$$(gcloud run services describe "${_MIDDLEWARE_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"
         HITL_URL="$$(gcloud run services describe "${_HITL_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"

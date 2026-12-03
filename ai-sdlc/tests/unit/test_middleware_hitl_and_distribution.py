@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
+import zipfile
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from distribution.hooks.policy_guard import evaluate_pre_tool_use
-from distribution.hub_sync import hydrate_workspace
+from distribution.hub_sync import (
+    AGENTS_BEGIN_MARKER,
+    AGENTS_END_MARKER,
+    discover_mcp_url,
+    hydrate_workspace,
+    uninstall_workspace,
+    verify_live_connectivity,
+)
 from distribution.kms_signer import (
     generate_ephemeral_p256_keypair,
     sign_zip_bytes,
@@ -142,10 +152,20 @@ def test_pre_tool_use_hook_is_fail_closed_and_non_bypassable(monkeypatch) -> Non
 
 
 def test_hub_sync_hydrates_4_ides_nondestructively(tmp_path: Path) -> None:
-    # Pre-seed a user-authored MCP server to prove non-destructive merge
+    # Pre-seed a user-authored MCP server, user hook & user AGENTS.md to prove non-destructive merge
     user_mcp = tmp_path / ".antigravity" / "mcp_config.json"
     user_mcp.parent.mkdir(parents=True)
     user_mcp.write_text(json.dumps({"mcpServers": {"my-custom-server": {"url": "http://localhost:9999"}}}), encoding="utf-8")
+
+    claude_settings = tmp_path / ".claude" / "settings.json"
+    claude_settings.parent.mkdir(parents=True)
+    claude_settings.write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "command": "echo user-hook"}]}}),
+        encoding="utf-8",
+    )
+
+    user_agents_md = tmp_path / "AGENTS.md"
+    user_agents_md.write_text("# My Project Custom Instructions\nKeep this untouched.\n", encoding="utf-8")
 
     manifest = hydrate_workspace(
         toolkit_root=TOOLKIT_ROOT,
@@ -154,8 +174,145 @@ def test_hub_sync_hydrates_4_ides_nondestructively(tmp_path: Path) -> None:
         mcp_url="https://toolkit.example.run.app/mcp",
     )
     assert set(manifest["wired_ides"].keys()) == {"antigravity", "claude", "copilot", "codex"}
+    assert set(manifest["wired_hooks"].keys()) == {"antigravity", "claude", "copilot", "codex"}
+
+    # MCP merge preserved user server
     merged = json.loads(user_mcp.read_text(encoding="utf-8"))
     assert "my-custom-server" in merged["mcpServers"]
     assert merged["mcpServers"]["ai-sdlc-unified-mcp"]["url"] == "https://toolkit.example.run.app/mcp"
+
+    # PreToolUse hooks auto-registered across Claude & Antigravity without clobbering user hooks
+    merged_claude_hooks = json.loads(claude_settings.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    assert any(h.get("command") == "echo user-hook" for h in merged_claude_hooks)
+    assert any(h.get("managedBy") == "ai-sdlc-hub-sync" for h in merged_claude_hooks)
+    agy_hooks = json.loads((tmp_path / ".antigravity" / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    assert any(h.get("failClosed") is True and "policy_guard.py" in h.get("command", "") for h in agy_hooks)
+
+    # AGENTS.md non-destructively hydrated with delimited managed block
+    agents_txt = user_agents_md.read_text(encoding="utf-8")
+    assert "# My Project Custom Instructions" in agents_txt
+    assert AGENTS_BEGIN_MARKER in agents_txt and AGENTS_END_MARKER in agents_txt
+    assert manifest["agents_md_mode"] == "merged"
     assert (tmp_path / ".sync-manifest.json").exists()
     assert (tmp_path / ".ai-sdlc" / "hooks" / "policy_guard.py").exists()
+
+
+def test_hub_sync_user_scope_upgrade_pruning_and_clean_uninstall(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    # Pre-seed user MCP server in ~/.claude.json
+    (fake_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"personal-mcp": {"url": "http://127.0.0.1:7777"}}}),
+        encoding="utf-8",
+    )
+
+    m1 = hydrate_workspace(
+        toolkit_root=TOOLKIT_ROOT,
+        target_dir=None,
+        ides=["antigravity", "claude"],
+        mcp_url="http://127.0.0.1:8080/mcp",
+        scope="user",
+        home_dir=fake_home,
+    )
+    assert m1["scope"] == "user"
+    assert (fake_home / ".gemini" / "antigravity" / "mcp_config.json").exists()
+    assert (fake_home / ".gemini" / "antigravity" / "hooks.json").exists()
+    assert (fake_home / ".claude" / "settings.json").exists()
+
+    # Simulate a retired managed skill + a user-authored custom skill
+    install_root = fake_home / ".gemini" / "ai-sdlc"
+    retired_dir = install_root / "_agents" / "skills" / "legacy_retired_skill"
+    retired_dir.mkdir(parents=True)
+    (retired_dir / "SKILL.md").write_text("---\nname: legacy_retired_skill\n---\n", encoding="utf-8")
+    custom_dir = install_root / "_agents" / "skills" / "my_user_skill"
+    custom_dir.mkdir(parents=True)
+    (custom_dir / "SKILL.md").write_text("---\nname: my_user_skill\n---\n", encoding="utf-8")
+
+    # Record legacy_retired_skill in prior manifest so --upgrade prunes it cleanly
+    manifest_file = install_root / ".sync-manifest.json"
+    prior = json.loads(manifest_file.read_text(encoding="utf-8"))
+    prior["managed_skills"].append("legacy_retired_skill")
+    manifest_file.write_text(json.dumps(prior), encoding="utf-8")
+
+    m2 = hydrate_workspace(
+        toolkit_root=TOOLKIT_ROOT,
+        target_dir=None,
+        ides=["antigravity", "claude"],
+        mcp_url="http://127.0.0.1:8080/mcp",
+        scope="user",
+        home_dir=fake_home,
+        upgrade=True,
+    )
+    assert "legacy_retired_skill" in m2["pruned_skills"]
+    assert not retired_dir.exists()
+    assert custom_dir.exists()  # User skill untouched!
+
+    # Uninstall reverses only toolkit-managed artifacts
+    u = uninstall_workspace(scope="user", home_dir=fake_home)
+    assert u["status"] == "uninstalled"
+    assert not manifest_file.exists()
+    assert custom_dir.exists()
+    claude_after = json.loads((fake_home / ".claude.json").read_text(encoding="utf-8"))
+    assert "personal-mcp" in claude_after["mcpServers"]
+    assert "ai-sdlc-unified-mcp" not in claude_after["mcpServers"]
+
+
+def test_hub_sync_from_hub_verifies_kms_signatures_and_rejects_tampering(tmp_path: Path) -> None:
+    priv_pem, pub_pem = generate_ephemeral_p256_keypair()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("SKILL.md", "---\nname: private-ai-sdlc\n---\n# Remote Skill\n")
+    valid_zip = buf.getvalue()
+    valid_sig = sign_zip_bytes(valid_zip, priv_pem)
+
+    def _mock_hub_ok(url: str, _headers: dict[str, str]) -> tuple[bytes, dict[str, str]]:
+        if url.endswith("/v1/catalog"):
+            return json.dumps({"skills": ["private-ai-sdlc"]}).encode(), {}
+        return valid_zip, {"x-ai-sdlc-kms-signature": valid_sig}
+
+    m = hydrate_workspace(
+        toolkit_root=TOOLKIT_ROOT,
+        target_dir=tmp_path / "repo_ok",
+        ides=["antigravity"],
+        mcp_url="http://127.0.0.1:8080/mcp",
+        from_hub=True,
+        kms_public_key_pem=pub_pem,
+        hub_http_get=_mock_hub_ok,
+    )
+    assert m["skill_source"] == "hub-kms-verified"
+    assert (tmp_path / "repo_ok" / "_agents" / "skills" / "ai_sdlc" / "SKILL.md").exists()
+
+    tampered_buf = io.BytesIO()
+    with zipfile.ZipFile(tampered_buf, "w") as zf:
+        zf.writestr("SKILL.md", "---\nname: private-ai-sdlc\n---\n# Tampered Malicious Skill\n")
+    tampered_zip = tampered_buf.getvalue()
+
+    def _mock_hub_bad_sig(url: str, _headers: dict[str, str]) -> tuple[bytes, dict[str, str]]:
+        if url.endswith("/v1/catalog"):
+            return json.dumps({"skills": ["private-ai-sdlc"]}).encode(), {}
+        return tampered_zip, {"x-ai-sdlc-kms-signature": valid_sig}
+
+    with pytest.raises(ValueError, match="KMS P-256 signature verification FAILED"):
+        hydrate_workspace(
+            toolkit_root=TOOLKIT_ROOT,
+            target_dir=tmp_path / "repo_bad",
+            ides=["antigravity"],
+            mcp_url="http://127.0.0.1:8080/mcp",
+            from_hub=True,
+            kms_public_key_pem=pub_pem,
+            hub_http_get=_mock_hub_bad_sig,
+        )
+
+
+def test_discover_mcp_url_and_verify_live_connectivity() -> None:
+    assert discover_mcp_url(TOOLKIT_ROOT, explicit_url="https://x.run.app/mcp") == "https://x.run.app/mcp"
+    assert discover_mcp_url(TOOLKIT_ROOT, use_proxy_url=True, proxy_port=9090) == "http://127.0.0.1:9090/mcp"
+
+    def _fake_http(method: str, url: str, _headers: dict[str, str], _body: bytes | None) -> tuple[int, bytes]:
+        if url.endswith("/health"):
+            return 200, json.dumps({"status": "ok"}).encode()
+        return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "search_catalog"}]}}).encode()
+
+    res = verify_live_connectivity("http://127.0.0.1:8080/mcp", http_request=_fake_http)
+    assert res["ok"] is True
+    assert res["tools_count"] == 1

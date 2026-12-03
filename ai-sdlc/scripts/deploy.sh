@@ -205,6 +205,12 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
     --project="${PROJECT_ID}" \
     --member="serviceAccount:${CB_SA}" \
     --role="roles/iam.serviceAccountUser" >/dev/null
+  # Allow Cloud Build SA to mint OIDC ID tokens for itself via iamcredentials:generateIdToken
+  # when running Step 6 Zero-Trust Cloud Run smoke checks.
+  gcloud iam service-accounts add-iam-policy-binding "${CB_SA}" \
+    --project="${PROJECT_ID}" \
+    --member="serviceAccount:${CB_SA}" \
+    --role="roles/iam.serviceAccountTokenCreator" >/dev/null
 fi
 
 echo "[5/5] Submitting Google Cloud Build deployment (${ENV_NAME} -> ${PROJECT_ID} / ${GCP_REGION})..."

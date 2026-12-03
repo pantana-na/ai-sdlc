@@ -69,3 +69,31 @@ def test_hitl_signature_rejects_expired_and_tampered_tokens(
 def test_pre_tool_use_always_denies_dangerous_commands(cmd: str) -> None:
     verdict = evaluate_pre_tool_use({"tool_name": "bash", "tool_input": {"command": cmd}})
     assert verdict["decision"] == "deny"
+
+
+@given(
+    user_prose=st.text(
+        alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .,-_#\n",
+        min_size=5,
+        max_size=120,
+    ).filter(lambda s: s.strip() != ""),
+)
+def test_agents_md_hydrate_upgrade_uninstall_preserves_user_content(user_prose: str) -> None:
+    import tempfile
+    from pathlib import Path
+
+    from distribution.hub_sync import hydrate_agents_md, remove_managed_agents_md
+
+    toolkit_root = Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td)
+        (repo / "AGENTS.md").write_text(user_prose, encoding="utf-8")
+        mode1 = hydrate_agents_md(toolkit_root, repo)
+        mode2 = hydrate_agents_md(toolkit_root, repo)
+        assert mode1 == "merged" and mode2 == "merged"
+        mid = (repo / "AGENTS.md").read_text(encoding="utf-8")
+        assert user_prose.strip() in mid
+        assert mid.count("<!-- BEGIN AI-SDLC MANAGED -->") == 1
+        assert remove_managed_agents_md(repo, mode2) is True
+        after = (repo / "AGENTS.md").read_text(encoding="utf-8")
+        assert after.strip() == user_prose.strip()

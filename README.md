@@ -38,8 +38,11 @@ cp .env.example .env
 gcloud run services proxy ai-sdlc-mcp-middleware-nonprod \
   --project=<YOUR_GCP_PROJECT> --region=asia-southeast1 --port=8080
 
-# 4. Wire customer IDEs (Antigravity, Claude Code, VS Code/Copilot, OpenAI Codex) in 1 command
-./scripts/wire-ide.sh --ide all --target-dir /path/to/customer-repo --mcp-url http://127.0.0.1:8080/mcp
+# 4. Wire customer IDEs (auto-discovers live Cloud Run URL, auto-registers PreToolUse hooks,
+#    merges AGENTS.md non-destructively, and verifies live /health + MCP tools/list!)
+./scripts/wire-ide.sh --scope user --ide all --env nonprod --verify
+# Or wire a specific team repository via local authenticated proxy (--upgrade / --uninstall supported):
+./scripts/wire-ide.sh --scope repo --target-dir /path/to/customer-repo --ide all --use-proxy --verify
 
 # 5. Run full local verification (47 Unit + Hypothesis PBT tests + ruff with Bandit S-rules)
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
