@@ -156,6 +156,18 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
       --display-name="AI-SDLC Infrastructure Manager Runner"
   fi
 
+  # Bootstrap Middleware SA idempotently so project-level Vertex AI IAM survives teardown/redeploy
+  MW_SA="ai-sdlc-mw-${ENV_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+  if ! gcloud iam service-accounts describe "${MW_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud iam service-accounts create "ai-sdlc-mw-${ENV_NAME}" \
+      --project="${PROJECT_ID}" \
+      --display-name="AI-SDLC Unified MCP Middleware (${ENV_NAME})"
+  fi
+  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+    --member="serviceAccount:${MW_SA}" \
+    --role="roles/aiplatform.user" \
+    --condition=None >/dev/null
+
   # Bootstrap Agent Runtime SA idempotently so Vertex AI / Model Armor roles exist before deploy
   AGENT_SA="ai-sdlc-agent-${ENV_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
   if ! gcloud iam service-accounts describe "${AGENT_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then

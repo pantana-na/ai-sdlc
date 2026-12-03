@@ -26,10 +26,11 @@ data "google_artifact_registry_repository" "toolkit" {
 }
 
 # 2. Dedicated Least-Privilege Service Accounts (Zero Default Compute SA)
-resource "google_service_account" "middleware_sa" {
-  count        = local.provision_cloud ? 1 : 0
-  account_id   = "ai-sdlc-mw-${var.environment}"
-  display_name = "AI-SDLC Unified MCP Middleware (${var.environment})"
+# Middleware & Agent Runtime SAs are bootstrapped idempotently by deploy.sh so project-level
+# Vertex AI / Model Armor roles survive Infrastructure Manager teardown-and-redeploy cleanly.
+data "google_service_account" "middleware_sa" {
+  count      = local.provision_cloud ? 1 : 0
+  account_id = "ai-sdlc-mw-${var.environment}"
 }
 
 resource "google_service_account" "hitl_sa" {
@@ -65,7 +66,7 @@ resource "google_service_account_iam_member" "cb_act_as_agent_runtime" {
 # Allow Cloud Build SA to update Cloud Run middleware env vars (wiring AGENT_ENGINE_RESOURCE_NAME)
 resource "google_service_account_iam_member" "cb_act_as_middleware" {
   count              = local.provision_cloud ? 1 : 0
-  service_account_id = google_service_account.middleware_sa[0].name
+  service_account_id = data.google_service_account.middleware_sa[0].name
   role               = "roles/iam.serviceAccountUser"
   member             = "serviceAccount:${data.google_project.current.number}-compute@developer.gserviceaccount.com"
 }
@@ -108,7 +109,7 @@ resource "google_spanner_database" "sdlc_graph_db" {
 # Database-scoped Spanner IAM for Middleware, HITL Gate, Agent Runtime & 3 Persona Toolboxes
 resource "google_spanner_database_iam_member" "core_spanner_users" {
   for_each = local.provision_cloud ? toset([
-    "serviceAccount:${google_service_account.middleware_sa[0].email}",
+    "serviceAccount:${data.google_service_account.middleware_sa[0].email}",
     "serviceAccount:${google_service_account.hitl_sa[0].email}",
     "serviceAccount:${data.google_service_account.agent_runtime_sa[0].email}",
   ]) : toset([])
@@ -168,7 +169,7 @@ resource "google_kms_crypto_key_iam_member" "middleware_kms_pubkey_viewer" {
   count         = local.provision_cloud ? 1 : 0
   crypto_key_id = data.google_kms_crypto_key.skill_signing_key[0].id
   role          = "roles/cloudkms.publicKeyViewer"
-  member        = "serviceAccount:${google_service_account.middleware_sa[0].email}"
+  member        = "serviceAccount:${data.google_service_account.middleware_sa[0].email}"
 }
 
 resource "google_kms_crypto_key_iam_member" "cb_kms_key_viewer" {
@@ -205,7 +206,7 @@ resource "google_storage_bucket_iam_member" "middleware_skills_reader" {
   count  = local.provision_cloud ? 1 : 0
   bucket = google_storage_bucket.skills_registry[0].name
   role   = "roles/storage.objectViewer"
-  member = "serviceAccount:${google_service_account.middleware_sa[0].email}"
+  member = "serviceAccount:${data.google_service_account.middleware_sa[0].email}"
 }
 
 # 6. Cloud DLP Inspect Template + Model Armor Template (Explicitly Bound via sdp_settings!)
@@ -384,7 +385,7 @@ resource "google_cloud_run_v2_service" "unified_mcp_middleware" {
   ingress             = local.enable_alb_waf ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_ALL"
 
   template {
-    service_account = google_service_account.middleware_sa[0].email
+    service_account = data.google_service_account.middleware_sa[0].email
     scaling {
       min_instance_count = var.cloud_run_min_instances
       max_instance_count = var.cloud_run_max_instances
@@ -485,7 +486,7 @@ resource "google_cloud_run_v2_service_iam_member" "middleware_authorized_callers
 
 resource "google_cloud_run_v2_service_iam_member" "hitl_authorized_callers" {
   for_each = local.provision_cloud ? toset(concat(var.iap_allowed_principals, [
-    "serviceAccount:${google_service_account.middleware_sa[0].email}",
+    "serviceAccount:${data.google_service_account.middleware_sa[0].email}",
     "serviceAccount:${data.google_service_account.agent_runtime_sa[0].email}",
   ])) : toset([])
   project  = var.project_id
@@ -501,7 +502,7 @@ resource "google_cloud_run_v2_service_iam_member" "toolbox_middleware_invokers" 
   location = var.gcp_region
   name     = google_cloud_run_v2_service.mcp_toolbox_persona[each.key].name
   role     = "roles/run.invoker"
-  member   = "serviceAccount:${google_service_account.middleware_sa[0].email}"
+  member   = "serviceAccount:${data.google_service_account.middleware_sa[0].email}"
 }
 
 resource "google_cloud_run_v2_service_iam_member" "toolbox_agent_invokers" {
