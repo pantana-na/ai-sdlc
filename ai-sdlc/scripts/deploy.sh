@@ -55,6 +55,7 @@ REQUIRED_APIS=(
   iamcredentials.googleapis.com
   cloudbuild.googleapis.com
   artifactregistry.googleapis.com
+  containeranalysis.googleapis.com
   run.googleapis.com
   spanner.googleapis.com
   secretmanager.googleapis.com
