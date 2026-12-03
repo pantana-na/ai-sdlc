@@ -23,6 +23,7 @@ TOOLKIT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 ENV_NAME="nonprod"
 ENV_FILE="${TOOLKIT_ROOT}/.env"
+OUT_ROOT="${TOOLKIT_ROOT}"
 DRY_RUN="false"
 SKIP_BOOTSTRAP="false"
 
@@ -30,6 +31,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --env) ENV_NAME="$2"; shift 2 ;;
     --env-file) ENV_FILE="$2"; shift 2 ;;
+    --out-root) OUT_ROOT="$2"; shift 2 ;;
     --dry-run) DRY_RUN="true"; shift ;;
     --skip-bootstrap) SKIP_BOOTSTRAP="true"; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
@@ -72,7 +74,7 @@ REQUIRED_APIS=(
 )
 
 echo "[1/5] Validating & compiling centralized configuration (${ENV_FILE})..."
-"${PYTHON_BIN}" "${TOOLKIT_ROOT}/scripts/render_env_config.py" --env "${ENV_FILE}" --root "${TOOLKIT_ROOT}"
+"${PYTHON_BIN}" "${TOOLKIT_ROOT}/scripts/render_env_config.py" --env "${ENV_FILE}" --root "${OUT_ROOT}"
 
 echo "[2/5] Validating customer_seed overlays & secret hygiene..."
 "${PYTHON_BIN}" "${TOOLKIT_ROOT}/scripts/validate_seed.py" --seed-dir "${TOOLKIT_ROOT}/config/customer_seed" --env "${ENV_NAME}"
@@ -81,9 +83,9 @@ echo "[3/5] Linting all 10 skills & slicing per-persona MCP Toolbox configs..."
 "${PYTHON_BIN}" "${TOOLKIT_ROOT}/scripts/validate_skills_and_plugins.py" --root "${TOOLKIT_ROOT}"
 "${PYTHON_BIN}" "${TOOLKIT_ROOT}/services/mcp_toolbox/render_persona_tools.py" \
   --master "${TOOLKIT_ROOT}/services/mcp_toolbox/tools.yaml" \
-  --out-dir "${TOOLKIT_ROOT}/services/mcp_toolbox/personas"
+  --out-dir "${OUT_ROOT}/services/mcp_toolbox/personas"
 
-SUBS_FILE="${TOOLKIT_ROOT}/ci/substitutions.${ENV_NAME}.json"
+SUBS_FILE="${OUT_ROOT}/ci/substitutions.${ENV_NAME}.json"
 PROJECT_ID="$("${PYTHON_BIN}" -c "import json; print(json.load(open('${SUBS_FILE}'))['_GCP_PROJECT'])")"
 GCP_REGION="$("${PYTHON_BIN}" -c "import json; print(json.load(open('${SUBS_FILE}'))['_GCP_REGION'])")"
 AI_REGION="$("${PYTHON_BIN}" -c "import json; print(json.load(open('${SUBS_FILE}'))['_AI_REGION'])")"

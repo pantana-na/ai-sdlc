@@ -57,7 +57,7 @@ def test_cloudbuild_and_dockerfiles_enforce_slsa_l3_nonroot_and_no_curl_sh() -> 
         assert "| sh" not in txt and "| bash" not in txt, f"Unpinned curl|sh forbidden: {dockerfile}"
 
 
-def test_deploy_and_zero_residual_scripts_dry_run_succeed() -> None:
+def test_deploy_and_zero_residual_scripts_dry_run_succeed(tmp_path: Path) -> None:
     res = subprocess.run(
         [
             str(TOOLKIT_ROOT / "scripts" / "deploy.sh"),
@@ -65,6 +65,8 @@ def test_deploy_and_zero_residual_scripts_dry_run_succeed() -> None:
             "nonprod",
             "--env-file",
             str(TOOLKIT_ROOT / ".env.example"),
+            "--out-root",
+            str(tmp_path),
             "--dry-run",
         ],
         capture_output=True,

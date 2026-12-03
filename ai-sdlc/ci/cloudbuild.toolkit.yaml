@@ -111,6 +111,10 @@ steps:
         tfvars_src = pathlib.Path("terraform/env/${_ENVIRONMENT}.tfvars.json")
         tfvars_dst = pathlib.Path("terraform/terraform.tfvars.json")
         data = json.loads(tfvars_src.read_text(encoding="utf-8"))
+        if data.get("project_id") != "${_GCP_PROJECT}":
+            raise SystemExit(
+                f"[FAIL] tfvars project_id ({data.get('project_id')}) != _GCP_PROJECT (${_GCP_PROJECT})"
+            )
         data["middleware_image_digest"] = pathlib.Path("/workspace/.mw_digest").read_text(encoding="utf-8").strip()
         data["hitl_image_digest"] = pathlib.Path("/workspace/.hitl_digest").read_text(encoding="utf-8").strip()
         tfvars_dst.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
