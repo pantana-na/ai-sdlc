@@ -150,17 +150,24 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
 
   PROJECT_NUM="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
   CB_SA="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
-  LOGS_BUCKET="gs://${PROJECT_NUM}-${GCP_REGION}-cloudbuild-logs"
-  if ! gcloud storage buckets describe "${LOGS_BUCKET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-    gcloud storage buckets create "${LOGS_BUCKET}" \
+  for bucket in \
+    "gs://${PROJECT_NUM}-${GCP_REGION}-cloudbuild-logs" \
+    "gs://${PROJECT_ID}_infra_manager_staging"; do
+    if ! gcloud storage buckets describe "${bucket}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+      gcloud storage buckets create "${bucket}" \
+        --project="${PROJECT_ID}" \
+        --location="${GCP_REGION}" \
+        --uniform-bucket-level-access
+    fi
+    gcloud storage buckets add-iam-policy-binding "${bucket}" \
       --project="${PROJECT_ID}" \
-      --location="${GCP_REGION}" \
-      --uniform-bucket-level-access
-  fi
-  gcloud storage buckets add-iam-policy-binding "${LOGS_BUCKET}" \
-    --project="${PROJECT_ID}" \
-    --member="serviceAccount:${CB_SA}" \
-    --role="roles/storage.admin" >/dev/null
+      --member="serviceAccount:${CB_SA}" \
+      --role="roles/storage.admin" >/dev/null
+    gcloud storage buckets add-iam-policy-binding "${bucket}" \
+      --project="${PROJECT_ID}" \
+      --member="serviceAccount:${INFRA_SA}" \
+      --role="roles/storage.admin" >/dev/null
+  done
   for cb_role in \
     roles/config.admin \
     roles/artifactregistry.writer \
