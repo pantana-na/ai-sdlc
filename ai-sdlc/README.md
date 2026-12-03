@@ -19,7 +19,7 @@ cd ai-sdlc
 cp .env.example .env
 ```
 Edit `.env` to set your customer values:
-- `NONPROD_GCP_PROJECT` / `PROD_GCP_PROJECT` (e.g., `ai-sdlc-516608`)
+- `NONPROD_GCP_PROJECT` / `PROD_GCP_PROJECT` (e.g., `my-org-ai-sdlc-nonprod` / `my-org-ai-sdlc-prod`)
 - `IAP_ALLOWED_PRINCIPALS` (e.g., `user:admin@your-org.com` or `group:engineering@your-org.com` — **never `allUsers`**)
 - `GCP_REGION` / `AI_REGION` (default co-located **`asia-southeast1`**, reconfigurable to any region)
 - `TOOLKIT_PROFILE` (`lite` | `standard` | `sovereign`) and `COMPLIANCE_OVERLAYS` (`pdpa,gdpr,hipaa,pci_dss,sox,iso27001`)
@@ -52,9 +52,9 @@ Everyday developers do **not** run `deploy.sh`, do **not** need `.env`, and do *
 ### One-Time Platform Admin Prerequisite
 1. Add the developer's Google account or Google Group (e.g., `group:engineering@your-org.com`) to `IAP_ALLOWED_PRINCIPALS` in `.env` and run `./scripts/deploy.sh` (grants least-privilege `roles/run.invoker` only).
 2. Share these 3 non-secret values with your developers:
-   - **`PROJECT_ID`** (e.g., `ai-sdlc-516608`)
+   - **`PROJECT_ID`** (e.g., `<YOUR_GCP_PROJECT>`)
    - **`REGION`** (e.g., `asia-southeast1`)
-   - **`LIVE_MCP_URL`** (e.g., `https://ai-sdlc-mcp-middleware-nonprod-ck6hhzxnia-as.a.run.app/mcp`)
+   - **`LIVE_MCP_URL`** (e.g., `https://<YOUR_MIDDLEWARE_SERVICE_URL>/mcp`)
 
 ### Fresh Laptop Prerequisites
 Install on the developer's laptop (macOS / Linux / WSL2):
@@ -82,7 +82,7 @@ cd ai-sdlc/ai-sdlc
 ./scripts/wire-ide.sh \
   --scope user \
   --ide all \
-  --mcp-url "https://ai-sdlc-mcp-middleware-nonprod-ck6hhzxnia-as.a.run.app/mcp" \
+  --mcp-url "https://<YOUR_MIDDLEWARE_SERVICE_URL>/mcp" \
   --verify
 ```
 *(Or wire a single IDE by passing `--ide antigravity`, `--ide claude`, `--ide copilot`, or `--ide codex`.)*
@@ -92,8 +92,8 @@ cd ai-sdlc/ai-sdlc
 > ```bash
 > # Terminal 1 — start local OIDC-authenticated tunnel (auto-refreshes tokens, zero static keys):
 > gcloud run services proxy ai-sdlc-mcp-middleware-nonprod \
->   --project=ai-sdlc-516608 \
->   --region=asia-southeast1 \
+>   --project=<YOUR_GCP_PROJECT> \
+>   --region=<YOUR_GCP_REGION> \
 >   --port=8080
 >
 > # Terminal 2 — point your IDEs to http://127.0.0.1:8080/mcp and verify:
@@ -117,7 +117,7 @@ Every other developer on a fresh laptop then **only** runs:
 gcloud auth login
 git clone <your-app-repo>
 gcloud run services proxy ai-sdlc-mcp-middleware-nonprod \
-  --project=ai-sdlc-516608 --region=asia-southeast1 --port=8080
+  --project=<YOUR_GCP_PROJECT> --region=<YOUR_GCP_REGION> --port=8080
 ```
 Open the repo in **Antigravity, Claude Code, VS Code/Copilot, or OpenAI Codex** — rules, skills, `PreToolUse` hooks, and `/mcp` are active immediately.
 
@@ -157,7 +157,7 @@ If you ran `deploy.sh` locally (so `scripts/ide-wiring.json` exists), omit `--mc
 
 ### Manual Connectivity Verification (Optional `curl` Check)
 ```bash
-export LIVE_MW_URL="https://ai-sdlc-mcp-middleware-nonprod-ck6hhzxnia-as.a.run.app"
+export LIVE_MW_URL="https://<YOUR_MIDDLEWARE_SERVICE_URL>"
 
 # 1. Verify /health directly via Cloud Run Zero-Trust IAM (user account token):
 TOKEN="$(gcloud auth print-identity-token)"
