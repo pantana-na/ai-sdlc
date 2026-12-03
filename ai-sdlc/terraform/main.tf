@@ -163,6 +163,13 @@ resource "google_kms_crypto_key_iam_member" "middleware_kms_pubkey_viewer" {
   member        = "serviceAccount:${google_service_account.middleware_sa[0].email}"
 }
 
+resource "google_kms_crypto_key_iam_member" "cb_kms_key_viewer" {
+  count         = local.provision_cloud ? 1 : 0
+  crypto_key_id = data.google_kms_crypto_key.skill_signing_key[0].id
+  role          = "roles/cloudkms.viewer"
+  member        = "serviceAccount:${data.google_project.current.number}-compute@developer.gserviceaccount.com"
+}
+
 resource "google_kms_crypto_key" "cmek_key" {
   count           = local.enable_cmek_eff ? 1 : 0
   name            = "ai-sdlc-cmek-${var.environment}"

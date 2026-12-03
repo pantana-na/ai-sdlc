@@ -33,14 +33,21 @@ from scripts.validate_skills_and_plugins import package_skill_deterministic  # n
 
 def _resolve_enabled_key_version(kms_client: Any, project: str, location: str, keyring: str, key_name: str, requested_version: str) -> str:
     """Resolve the requested key version if ENABLED, else fall back to the latest ENABLED version."""
+    from google.api_core import exceptions as gcp_exc
     from google.cloud import kms
 
     key_path = kms_client.crypto_key_path(project, location, keyring, key_name)
-    enabled_versions = [
-        v.name
-        for v in kms_client.list_crypto_key_versions(request={"parent": key_path})
-        if v.state == kms.CryptoKeyVersion.CryptoKeyVersionState.ENABLED
-    ]
+    try:
+        enabled_versions = [
+            v.name
+            for v in kms_client.list_crypto_key_versions(request={"parent": key_path})
+            if v.state == kms.CryptoKeyVersion.CryptoKeyVersionState.ENABLED
+        ]
+    except gcp_exc.PermissionDenied:
+        # Least-privilege signerVerifier SAs can call get_public_key/asymmetric_sign without list permission
+        fallback_ver = requested_version if (requested_version and requested_version != "auto") else "1"
+        return str(kms_client.crypto_key_version_path(project, location, keyring, key_name, fallback_ver))
+
     if not enabled_versions:
         raise RuntimeError(
             f"No ENABLED CryptoKeyVersion found for {key_path}; "
