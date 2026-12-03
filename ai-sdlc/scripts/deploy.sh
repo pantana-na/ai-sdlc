@@ -149,6 +149,13 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
   done
 
   PROJECT_NUM="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
+  LOGS_BUCKET="gs://${PROJECT_NUM}-${GCP_REGION}-cloudbuild-logs"
+  if ! gcloud storage buckets describe "${LOGS_BUCKET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud storage buckets create "${LOGS_BUCKET}" \
+      --project="${PROJECT_ID}" \
+      --location="${GCP_REGION}" \
+      --uniform-bucket-level-access
+  fi
   CB_SA="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
   for cb_role in \
     roles/config.admin \
