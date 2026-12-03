@@ -108,35 +108,52 @@ def build_sync_payload(
     environment: str = "nonprod",
     specs_dir: Path | None = None,
     seed_demo: bool = False,
+    effective_seed_path: Path | None = None,
 ) -> SyncPayload:
     """Build deterministic, idempotent Spanner upsert payload from Git sources."""
     if environment == "prod" and seed_demo:
         raise ValueError("--seed-demo is strictly prohibited in prod environment")
 
     manifest = yaml.safe_load((seed_dir / "seed_manifest.yaml").read_text(encoding="utf-8")) or {}
+    effective: dict[str, Any] = {}
+    if effective_seed_path and effective_seed_path.exists():
+        effective = yaml.safe_load(effective_seed_path.read_text(encoding="utf-8")) or {}
+
     reqs_by_id: dict[str, dict[str, Any]] = {}
 
-    if manifest.get("include_waf_saif_baseline", True):
+    include_baseline = bool(
+        effective.get("include_waf_saif_baseline", manifest.get("include_waf_saif_baseline", True))
+    )
+    if include_baseline:
         for r in BASELINE_REQUIREMENTS:
             rec = dict(r)
             rec["content_sha256"] = sha256_text(f"{rec['req_id']}:{rec['title']}:{rec['description']}")
             reqs_by_id[rec["req_id"]] = rec
 
-    for ov in manifest.get("compliance_overlays") or []:
-        ov_path = seed_dir / "overlays" / f"{str(ov).strip().lower()}.yaml"
-        if ov_path.exists():
-            ov_doc = yaml.safe_load(ov_path.read_text(encoding="utf-8")) or {}
-            for r in ov_doc.get("requirements") or []:
-                rec = {
-                    "req_id": r["req_id"],
-                    "framework": r["framework"],
-                    "policy_source": f"OVERLAY:{ov}",
-                    "title": r["title"],
-                    "severity": r["severity"],
-                    "description": r["description"],
-                    "content_sha256": sha256_text(f"{r['req_id']}:{r['title']}:{r['description']}"),
-                }
-                reqs_by_id[rec["req_id"]] = rec
+    manifest_overlays = [
+        str(ov).strip().lower() for ov in (manifest.get("compliance_overlays") or []) if str(ov).strip()
+    ]
+    effective_overlays = [
+        str(ov).strip().lower() for ov in (effective.get("compliance_overlays") or []) if str(ov).strip()
+    ]
+    active_overlays = sorted(set(manifest_overlays) | set(effective_overlays))
+
+    for ov in active_overlays:
+        ov_path = seed_dir / "overlays" / f"{ov}.yaml"
+        if not ov_path.exists():
+            raise ValueError(f"Unknown compliance overlay '{ov}': expected file {ov_path}")
+        ov_doc = yaml.safe_load(ov_path.read_text(encoding="utf-8")) or {}
+        for r in ov_doc.get("requirements") or []:
+            rec = {
+                "req_id": r["req_id"],
+                "framework": r["framework"],
+                "policy_source": f"OVERLAY:{ov}",
+                "title": r["title"],
+                "severity": r["severity"],
+                "description": r["description"],
+                "content_sha256": sha256_text(f"{r['req_id']}:{r['title']}:{r['description']}"),
+            }
+            reqs_by_id[rec["req_id"]] = rec
 
     chunks: list[dict[str, Any]] = []
     custom_dir = seed_dir / str(manifest.get("custom_policies_dir", "custom_policies"))
@@ -392,6 +409,7 @@ def apply_payload_to_spanner(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build & apply idempotent Spanner sync payload.")
     parser.add_argument("--seed-dir", default="config/customer_seed")
+    parser.add_argument("--effective-seed", default="spanner/seed_effective.yaml")
     parser.add_argument("--specs-dir", default="specs")
     parser.add_argument("--env", default="nonprod", choices=["nonprod", "prod"])
     parser.add_argument("--project", default="")
@@ -401,15 +419,24 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
+    eff_path = Path(args.effective_seed).resolve() if args.effective_seed and Path(args.effective_seed).exists() else None
     payload = build_sync_payload(
         seed_dir=Path(args.seed_dir).resolve(),
         environment=args.env,
         specs_dir=Path(args.specs_dir).resolve() if Path(args.specs_dir).exists() else None,
         seed_demo=args.seed_demo,
+        effective_seed_path=eff_path,
+    )
+    overlays_loaded = sorted(
+        {
+            str(r["policy_source"]).split(":", 1)[1]
+            for r in payload.requirements
+            if str(r.get("policy_source", "")).startswith("OVERLAY:")
+        }
     )
     print(
         f"[OK] Spanner sync payload ready (env={payload.environment}, "
-        f"reqs={len(payload.requirements)}, services={len(payload.services)}, "
+        f"reqs={len(payload.requirements)}, overlays={overlays_loaded}, services={len(payload.services)}, "
         f"specs={len(payload.specs)}, chunks={len(payload.chunks)}, "
         f"digest={payload.content_digest()[:12]})"
     )

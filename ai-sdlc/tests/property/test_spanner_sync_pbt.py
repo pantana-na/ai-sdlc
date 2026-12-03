@@ -41,3 +41,38 @@ def test_sync_payload_is_strictly_idempotent(seed_demo: bool) -> None:
     p1 = build_sync_payload(TOOLKIT_ROOT / "config" / "customer_seed", "nonprod", seed_demo=seed_demo)
     p2 = build_sync_payload(TOOLKIT_ROOT / "config" / "customer_seed", "nonprod", seed_demo=seed_demo)
     assert p1.content_digest() == p2.content_digest()
+
+
+@given(
+    overlays=st.lists(
+        st.sampled_from(["pdpa", "gdpr", "hipaa", "pci_dss", "sox", "iso27001"]),
+        min_size=0,
+        max_size=6,
+    )
+)
+def test_effective_seed_overlay_union_is_order_and_duplicate_invariant(overlays: list[str]) -> None:
+    import tempfile
+
+    import yaml
+
+    with tempfile.TemporaryDirectory() as td:
+        eff_fwd = Path(td) / "eff_fwd.yaml"
+        eff_rev = Path(td) / "eff_rev.yaml"
+        eff_fwd.write_text(yaml.safe_dump({"compliance_overlays": overlays}), encoding="utf-8")
+        eff_rev.write_text(
+            yaml.safe_dump({"compliance_overlays": list(reversed(overlays)) + overlays}),
+            encoding="utf-8",
+        )
+        p_fwd = build_sync_payload(
+            TOOLKIT_ROOT / "config" / "customer_seed", "nonprod", effective_seed_path=eff_fwd
+        )
+        p_rev = build_sync_payload(
+            TOOLKIT_ROOT / "config" / "customer_seed", "nonprod", effective_seed_path=eff_rev
+        )
+        assert p_fwd.content_digest() == p_rev.content_digest()
+        loaded_overlays = {
+            r["policy_source"].split(":", 1)[1]
+            for r in p_fwd.requirements
+            if r["policy_source"].startswith("OVERLAY:")
+        }
+        assert loaded_overlays == set(overlays)

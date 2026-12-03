@@ -188,6 +188,7 @@ steps:
         fi
         python3 spanner/sync/spanner_sync.py \
           --seed-dir config/customer_seed \
+          --effective-seed spanner/seed_effective.yaml \
           --env "${_ENVIRONMENT}" \
           --project "${_GCP_PROJECT}" \
           --instance "${_SPANNER_INSTANCE}" \

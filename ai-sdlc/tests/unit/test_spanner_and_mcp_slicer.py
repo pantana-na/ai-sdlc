@@ -74,3 +74,37 @@ def test_rrf_ranking_prefers_items_present_in_both_lists() -> None:
     ranked = compute_rrf(["c1", "c2", "c3"], ["c2", "c4", "c1"])
     top_ids = [cid for cid, _ in ranked[:2]]
     assert set(top_ids) == {"c1", "c2"}
+
+
+def test_spanner_sync_unions_manifest_and_effective_seed_overlays(tmp_path: Path) -> None:
+    # Copy customer_seed to temp dir and set pdpa in seed_manifest.yaml + iso27001,pdpa in seed_effective.yaml
+    import shutil
+
+    seed_copy = tmp_path / "customer_seed"
+    shutil.copytree(TOOLKIT_ROOT / "config" / "customer_seed", seed_copy)
+    manifest_file = seed_copy / "seed_manifest.yaml"
+    manifest_doc = yaml.safe_load(manifest_file.read_text(encoding="utf-8")) or {}
+    manifest_doc["compliance_overlays"] = ["pdpa"]
+    manifest_file.write_text(yaml.safe_dump(manifest_doc, sort_keys=False), encoding="utf-8")
+
+    eff_file = tmp_path / "seed_effective.yaml"
+    eff_file.write_text(
+        yaml.safe_dump({"include_waf_saif_baseline": True, "compliance_overlays": ["ISO27001", "pdpa"]}),
+        encoding="utf-8",
+    )
+
+    payload = build_sync_payload(seed_copy, environment="nonprod", effective_seed_path=eff_file)
+    sources = {r["policy_source"] for r in payload.requirements}
+    assert "BASELINE" in sources
+    assert "OVERLAY:pdpa" in sources
+    assert "OVERLAY:iso27001" in sources
+    # Baseline (12) + pdpa + iso27001 requirements with zero duplicate req_ids
+    req_ids = [r["req_id"] for r in payload.requirements]
+    assert len(req_ids) == len(set(req_ids))
+    assert len(req_ids) > 12
+
+    # Unknown overlay must fail loudly (zero silent typos)
+    bad_eff = tmp_path / "bad_effective.yaml"
+    bad_eff.write_text(yaml.safe_dump({"compliance_overlays": ["nonexistent_overlay"]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown compliance overlay"):
+        build_sync_payload(seed_copy, environment="nonprod", effective_seed_path=bad_eff)

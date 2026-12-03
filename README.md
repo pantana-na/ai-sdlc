@@ -122,7 +122,7 @@ All platform configuration is centralized in **one unified `.env` file** (`Share
 | `ENABLE_VPC_SC` / `ENABLE_CMEK` | `false` / `false` | Auto-forced `true` when `TOOLKIT_PROFILE=sovereign` |
 | `ENABLE_SANDBOX_ZERO_EGRESS` | `false` | `false` = Standard Cloud NAT; `true` = sovereign allowlist-only egress |
 | `ENABLE_SEMANTIC_GOVERNANCE` | `false` | `false` = SSE streaming + 4-pt Model Armor/DLP; `true` = non-streaming NLC |
-| `COMPLIANCE_OVERLAYS` | *(empty)* | Comma-separated: `pdpa,gdpr,hipaa,pci_dss,sox,iso27001` |
+| `COMPLIANCE_OVERLAYS` | *(empty)* | Comma-separated: `pdpa,gdpr,hipaa,pci_dss,sox,iso27001` (rendered into `spanner/seed_effective.yaml` and automatically unioned with `config/customer_seed/seed_manifest.yaml` during Cloud Build) |
 
 #### 4. Spanner, Cloud Run, CI/CD, Feature Toggles, Secrets & FinOps
 | Variable | Default | Notes |
