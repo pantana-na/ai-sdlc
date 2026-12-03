@@ -121,6 +121,22 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
       --description="AI-SDLC Toolkit Immutable Containers"
   fi
 
+  # Cloud KMS KeyRings and CryptoKeys are non-deletable in GCP; bootstrap idempotently
+  # so Terraform delete-and-redeploy cycles never collide with 409 AlreadyExists.
+  KMS_KEYRING="ai-sdlc-keyring-${ENV_NAME}"
+  KMS_SIGN_KEY="ai-sdlc-skill-p256-${ENV_NAME}"
+  if ! gcloud kms keyrings describe "${KMS_KEYRING}" --location="${GCP_REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud kms keyrings create "${KMS_KEYRING}" --location="${GCP_REGION}" --project="${PROJECT_ID}"
+  fi
+  if ! gcloud kms keys describe "${KMS_SIGN_KEY}" --keyring="${KMS_KEYRING}" --location="${GCP_REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud kms keys create "${KMS_SIGN_KEY}" \
+      --project="${PROJECT_ID}" \
+      --location="${GCP_REGION}" \
+      --keyring="${KMS_KEYRING}" \
+      --purpose="asymmetric-signing" \
+      --default-algorithm="ec-sign-p256-sha256"
+  fi
+
   INFRA_SA="ai-sdlc-infra-mgr@${PROJECT_ID}.iam.gserviceaccount.com"
   if ! gcloud iam service-accounts describe "${INFRA_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
     gcloud iam service-accounts create "ai-sdlc-infra-mgr" \

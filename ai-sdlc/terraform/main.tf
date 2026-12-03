@@ -106,29 +106,23 @@ resource "google_secret_manager_secret_iam_member" "persona_secret_accessor" {
   member    = "serviceAccount:${google_service_account.mcp_persona_sa[each.key].email}"
 }
 
-# 5. Cloud KMS Asymmetric Signing Key (EC_SIGN_P256_SHA256) + Optional Tier-2 CMEK
-resource "google_kms_key_ring" "toolkit" {
+# 5. Cloud KMS Asymmetric Signing Key (Bootstrapped idempotently by deploy.sh; KMS is non-deletable in GCP)
+data "google_kms_key_ring" "toolkit" {
   count    = local.provision_cloud ? 1 : 0
   name     = "ai-sdlc-keyring-${var.environment}"
   location = var.gcp_region
 }
 
-resource "google_kms_crypto_key" "skill_signing_key" {
+data "google_kms_crypto_key" "skill_signing_key" {
   count    = local.provision_cloud ? 1 : 0
   name     = "ai-sdlc-skill-p256-${var.environment}"
-  key_ring = google_kms_key_ring.toolkit[0].id
-  purpose  = "ASYMMETRIC_SIGN"
-  labels   = var.labels
-  version_template {
-    algorithm        = "EC_SIGN_P256_SHA256"
-    protection_level = local.enable_cmek_eff ? "HSM" : "SOFTWARE"
-  }
+  key_ring = data.google_kms_key_ring.toolkit[0].id
 }
 
 resource "google_kms_crypto_key" "cmek_key" {
   count           = local.enable_cmek_eff ? 1 : 0
   name            = "ai-sdlc-cmek-${var.environment}"
-  key_ring        = google_kms_key_ring.toolkit[0].id
+  key_ring        = data.google_kms_key_ring.toolkit[0].id
   purpose         = "ENCRYPT_DECRYPT"
   rotation_period = "7776000s"
   labels          = var.labels

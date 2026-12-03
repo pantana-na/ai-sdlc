@@ -19,7 +19,7 @@ output "spanner_database_name" {
 }
 
 output "kms_skill_signing_key" {
-  value = length(google_kms_crypto_key.skill_signing_key) > 0 ? google_kms_crypto_key.skill_signing_key[0].id : ""
+  value = length(data.google_kms_crypto_key.skill_signing_key) > 0 ? data.google_kms_crypto_key.skill_signing_key[0].id : ""
 }
 
 output "model_armor_template_id" {
