@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import secrets
 import time
 from typing import Any
 
@@ -20,13 +21,19 @@ from pydantic import BaseModel, Field
 
 app = FastAPI(title="AI-SDLC Externalized HITL Policy Gate", version="1.0.0")
 
-# In production, loaded from Secret Manager via secret_key_ref (`SECRET_NAME_HITL_HMAC`)
-_DEFAULT_DEV_SECRET = "local-dev-hitl-hmac-secret-replace-via-secret-manager"
+# In production, loaded from Secret Manager via secret_key_ref (`SECRET_NAME_HITL_HMAC`).
+# For ephemeral local/nonprod instances without Secret Manager injection, use a per-process CSPRNG key.
+_EPHEMERAL_RUNTIME_KEY: bytes = secrets.token_bytes(32)
 _IDEMPOTENCY_STORE: dict[str, tuple[str, dict[str, Any]]] = {}
 
 
 def _signing_secret() -> bytes:
-    return os.getenv("HITL_HMAC_SECRET", _DEFAULT_DEV_SECRET).encode("utf-8")
+    configured = os.getenv("HITL_HMAC_SECRET", "").strip()
+    if configured:
+        return configured.encode("utf-8")
+    if os.getenv("AI_SDLC_ENV", "nonprod").strip().lower() == "prod":
+        raise RuntimeError("HITL_HMAC_SECRET must be mounted from Secret Manager in prod")
+    return _EPHEMERAL_RUNTIME_KEY
 
 
 def sign_hitl_approval(proposal_id: str, payload_sha256: str, approver_email: str, expires_at: int) -> str:

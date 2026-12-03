@@ -74,7 +74,8 @@ def generate_ephemeral_p256_keypair() -> tuple[bytes, bytes]:
 def sign_zip_bytes(zip_bytes: bytes, private_key_pem: bytes) -> str:
     """Sign canonical ZIP payload with ECDSA P-256 SHA-256 and return base64 signature."""
     priv = serialization.load_pem_private_key(private_key_pem, password=None)
-    assert isinstance(priv, ec.EllipticCurvePrivateKey)
+    if not isinstance(priv, ec.EllipticCurvePrivateKey):
+        raise TypeError("Expected an EllipticCurvePrivateKey (ECDSA P-256)")
     digest = compute_canonical_zip_digest(zip_bytes)
     sig = priv.sign(digest, ec.ECDSA(hashes.SHA256()))
     return base64.b64encode(sig).decode("ascii")
@@ -84,10 +85,11 @@ def verify_zip_signature(zip_bytes: bytes, signature_b64: str, public_key_pem: b
     """Verify base64 ECDSA P-256 signature against canonical ZIP payload."""
     try:
         pub = serialization.load_pem_public_key(public_key_pem)
-        assert isinstance(pub, ec.EllipticCurvePublicKey)
+        if not isinstance(pub, ec.EllipticCurvePublicKey):
+            return False
         digest = compute_canonical_zip_digest(zip_bytes)
         sig = base64.b64decode(signature_b64.encode("ascii"), validate=True)
         pub.verify(sig, digest, ec.ECDSA(hashes.SHA256()))
         return True
-    except (InvalidSignature, ValueError, AssertionError, zipfile.BadZipFile, zlib.error):
+    except (InvalidSignature, ValueError, TypeError, zipfile.BadZipFile, zlib.error):
         return False
