@@ -30,7 +30,6 @@ substitutions:
 options:
   requestedVerifyOption: VERIFIED   # Enforces SLSA Level 3 build provenance
   substitutionOption: ALLOW_LOOSE
-  logging: CLOUD_LOGGING_ONLY
   defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET
 
 steps:

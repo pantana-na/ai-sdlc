@@ -9,7 +9,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
     && mkdir -p /workspace /opt/sandbox && chown -R appuser:appuser /workspace
 
 # CodeMender CLI (`cm`) binary must be staged and SHA-256 verified by Cloud Build before COPY
-COPY --chown=root:root --chmod=0644 sandboxes/shared/runner.py /opt/sandbox/runner.py
+COPY --chown=root:root sandboxes/shared/runner.py /opt/sandbox/runner.py
+RUN chmod 0644 /opt/sandbox/runner.py
 
 ENV SANDBOX_WORKSPACE=/workspace \
     SANDBOX_EXEC_TIMEOUT_SEC=300 \

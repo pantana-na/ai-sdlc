@@ -12,7 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
 RUN pip install --no-cache-dir pytest==9.2.0 hypothesis==6.170.27 ruff==0.17.6
 
 # Copy verified, SHA-256 checked agy binary staged by Cloud Build (never curl|sh at runtime)
-COPY --chown=root:root --chmod=0644 sandboxes/shared/runner.py /opt/sandbox/runner.py
+COPY --chown=root:root sandboxes/shared/runner.py /opt/sandbox/runner.py
+RUN chmod 0644 /opt/sandbox/runner.py
 
 ENV SANDBOX_WORKSPACE=/workspace \
     SANDBOX_EXEC_TIMEOUT_SEC=300 \
