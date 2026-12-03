@@ -69,7 +69,7 @@ resource "google_spanner_instance" "sdlc_graph" {
   count            = local.provision_cloud ? 1 : 0
   name             = var.spanner_instance_name
   config           = "regional-${var.gcp_region}"
-  display_name     = "AI-SDLC Governing Knowledge Graph (${var.environment})"
+  display_name     = "AI-SDLC Graph (${var.environment})"
   processing_units = var.spanner_processing_units
   edition          = var.spanner_edition
   labels           = var.labels
@@ -164,8 +164,13 @@ resource "google_model_armor_template" "saif_4pt_guardrail" {
       filter_enforcement = "ENABLED"
       confidence_level   = "LOW_AND_ABOVE"
     }
-    malicious_uri_filter_settings {
-      filter_enforcement = "ENABLED"
+    # Malicious URI filter is currently supported only in select US/EU regions (not asia-southeast1).
+    # Outbound URL allowlisting & markdown exfil stripping are additionally enforced in ADK callback Point 4.
+    dynamic "malicious_uri_filter_settings" {
+      for_each = contains(["us-central1", "us-east4", "us-west1", "europe-west4"], var.ai_region) ? [1] : []
+      content {
+        filter_enforcement = "ENABLED"
+      }
     }
     sdp_settings {
       advanced_config {
@@ -301,17 +306,17 @@ resource "google_compute_security_policy" "tier2_cloud_armor" {
   }
 }
 
-# 10. Cloud Monitoring Online Evaluator Quality Alert (ALIGN_PERCENTILE_50)
+# 10. Cloud Monitoring P50 Latency SLO Alert (ALIGN_PERCENTILE_50 on built-in Cloud Run DISTRIBUTION metric)
 resource "google_monitoring_alert_policy" "agent_quality_slo" {
   count        = local.provision_cloud ? 1 : 0
-  display_name = "AI-SDLC Agent Quality Degradation (${var.environment})"
+  display_name = "AI-SDLC MCP & HITL P50 Latency SLO (${var.environment})"
   combiner     = "OR"
   conditions {
-    display_name = "Online Evaluator Median Score Below 0.95"
+    display_name = "Cloud Run P50 Request Latency Above 2000ms"
     condition_threshold {
-      filter          = "resource.type = \"aiplatform.googleapis.com/ReasoningEngine\" AND metric.type = \"aiplatform.googleapis.com/online_evaluator/scores\""
-      comparison      = "COMPARISON_LT"
-      threshold_value = 0.95
+      filter          = "resource.type = \"cloud_run_revision\" AND metric.type = \"run.googleapis.com/request_latencies\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 2000
       duration        = "300s"
       aggregations {
         alignment_period   = "300s"

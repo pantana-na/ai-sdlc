@@ -7,7 +7,7 @@ CREATE ROLE sdlc_readonly_role;
 CREATE ROLE sdlc_curator_role;
 CREATE ROLE sdlc_security_auditor_role;
 
-CREATE VIEW SecurityComplianceImpactView SQL SECURITY DEFINER AS
+CREATE VIEW SecurityComplianceImpactView SQL SECURITY INVOKER AS
 SELECT
   f.finding_id,
   f.scanner,
