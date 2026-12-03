@@ -34,6 +34,8 @@ def test_env_example_parses_and_renders_cleanly(tmp_path: Path) -> None:
     assert nonprod_tf["cloud_run_min_instances"] == 0
     assert prod_tf["cloud_run_min_instances"] == 1
     assert prod_tf["enable_tier1_alb_cloud_armor"] is False
+    assert nonprod_tf["secret_name_hitl_hmac"] == "ai-sdlc-hitl-signing-key"
+    assert nonprod_tf["alert_notification_channel"] == ""
 
 
 def test_sovereign_profile_auto_enforces_pattern_1a_vpc_sc_cmek() -> None:
@@ -81,7 +83,7 @@ def test_invalid_spanner_pu_increment_rejected() -> None:
 
 def test_shell_substitution_in_env_rejected(tmp_path: Path) -> None:
     bad_env = tmp_path / ".env"
-    bad_env.write_text("TOOLKIT_ORG_NAME=$(rm -rf /)\n", encoding="utf-8")
+    bad_env.write_text("OWNER_TEAM=$(rm -rf /)\n", encoding="utf-8")
     with pytest.raises(ValueError, match="shell command substitution"):
         parse_env_file_safe(bad_env)
 

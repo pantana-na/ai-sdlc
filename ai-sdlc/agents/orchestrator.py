@@ -19,7 +19,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
-from agents.models import ModelSpec, resolve_gemini4_model
+from agents.models import ModelSpec, ThinkingLevel, resolve_gemini4_model
 
 
 class CanonicalIntent(StrEnum):
@@ -79,16 +79,19 @@ def build_agent_roster(
     enable_autonomous_coder: bool = True,
     enable_codemender: bool = True,
     enable_dual_path_write: bool = True,
+    thinking_orchestrator: ThinkingLevel = "LOW",
+    thinking_deep: ThinkingLevel = "HIGH",
+    thinking_coding: ThinkingLevel = "MEDIUM",
 ) -> dict[str, SubagentSpec]:
     """Build the risk-partitioned ADK 2.0 agent roster from centralized config."""
     orch_model = resolve_gemini4_model(
-        "orchestrator", model_orchestrator, model_location, regional_fallback, ai_region, "LOW"
+        "orchestrator", model_orchestrator, model_location, regional_fallback, ai_region, thinking_orchestrator
     )
     deep_model = resolve_gemini4_model(
-        "deep_reasoning", model_deep, model_location, regional_fallback, ai_region, "HIGH"
+        "deep_reasoning", model_deep, model_location, regional_fallback, ai_region, thinking_deep
     )
     coding_model = resolve_gemini4_model(
-        "coding_tool", model_coding, model_location, regional_fallback, ai_region, "MEDIUM"
+        "coding_tool", model_coding, model_location, regional_fallback, ai_region, thinking_coding
     )
 
     roster: dict[str, SubagentSpec] = {

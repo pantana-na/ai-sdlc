@@ -13,6 +13,7 @@ Every LLM turn and tool call is guarded by live 4-point Model Armor + Cloud DLP 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from typing import Any
@@ -24,6 +25,8 @@ from agents.callbacks.saif_guardrails import (
     emit_parent_runtime_log,
 )
 from agents.orchestrator import build_agent_roster
+
+logger = logging.getLogger(__name__)
 
 
 def spanner_query_governing_policies(framework: str = "ALL") -> str:
@@ -142,9 +145,25 @@ def spanner_audit_security_findings(min_severity: str = "HIGH") -> str:
     return verdict.sanitized_text
 
 
+def _build_thinking_config(thinking_level: str) -> Any | None:
+    """Build Gemini 4 `GenerateContentConfig(thinking_config=...)` safely when supported by google-genai."""
+    try:
+        from google.genai import types
+
+        return types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level=thinking_level)  # type: ignore[arg-type]
+        )
+    except Exception:
+        return None
+
+
 def build_adk_agent_graph() -> dict[str, Any]:
     """Instantiate real `google-adk` LlmAgent instances wired to Gemini 4 & live Spanner tools."""
     from google.adk.agents import LlmAgent
+
+    t_orch = os.getenv("THINKING_LEVEL_ORCHESTRATOR", "LOW").upper()
+    t_deep = os.getenv("THINKING_LEVEL_DEEP", "HIGH").upper()
+    t_code = os.getenv("THINKING_LEVEL_CODING", "MEDIUM").upper()
 
     roster = build_agent_roster(
         model_location=os.getenv("MODEL_LOCATION", "global"),
@@ -156,11 +175,39 @@ def build_adk_agent_graph() -> dict[str, Any]:
         enable_autonomous_coder=os.getenv("ENABLE_AGENT_AUTONOMOUS_CODER", "true").lower() == "true",
         enable_codemender=os.getenv("ENABLE_AGENT_CODEMENDER", "false").lower() == "true",
         enable_dual_path_write=os.getenv("ENABLE_SPANNER_DUAL_PATH_WRITE", "true").lower() == "true",
+        thinking_orchestrator=t_orch,  # type: ignore[arg-type]
+        thinking_deep=t_deep,  # type: ignore[arg-type]
+        thinking_coding=t_code,  # type: ignore[arg-type]
     )
 
-    architect = LlmAgent(
+    def _make_agent(
+        name: str,
+        model_id: str,
+        thinking_level: str,
+        description: str,
+        instruction: str,
+        tools: list[Any] | None = None,
+        sub_agents: list[Any] | None = None,
+    ) -> Any:
+        kwargs: dict[str, Any] = {
+            "name": name,
+            "model": model_id,
+            "description": description,
+            "instruction": instruction,
+        }
+        gen_cfg = _build_thinking_config(thinking_level)
+        if gen_cfg is not None:
+            kwargs["generate_content_config"] = gen_cfg
+        if tools:
+            kwargs["tools"] = tools
+        if sub_agents:
+            kwargs["sub_agents"] = sub_agents
+        return LlmAgent(**kwargs)
+
+    architect = _make_agent(
         name="architect_graphrag",
-        model=roster["architect_graphrag"].model.model_id,
+        model_id=roster["architect_graphrag"].model.model_id,
+        thinking_level=roster["architect_graphrag"].model.thinking_level,
         description="Read-Only Architect & Spanner GraphRAG analyst for WAF/SAIF compliance and API blast radius.",
         instruction=(
             "You are the Enterprise AI-SDLC Architect & GraphRAG Agent. Always ground every policy or "
@@ -170,9 +217,10 @@ def build_adk_agent_graph() -> dict[str, Any]:
         tools=[spanner_query_governing_policies, spanner_analyze_blast_radius],
     )
 
-    curator = LlmAgent(
+    curator = _make_agent(
         name="sdd_curator",
-        model=roster["sdd_curator"].model.model_id,
+        model_id=roster["sdd_curator"].model.model_id,
+        thinking_level=roster["sdd_curator"].model.thinking_level,
         description="SDD & Governing Knowledge Curator that prepares PROPOSED ADR/Spec drafts for HITL review.",
         instruction=(
             "You are the SDD & Knowledge Curator Agent. Query existing governing policies via "
@@ -189,9 +237,10 @@ def build_adk_agent_graph() -> dict[str, Any]:
     sub_agents = [architect, curator]
 
     if "security_codemender" in roster:
-        sec_agent = LlmAgent(
+        sec_agent = _make_agent(
             name="security_codemender",
-            model=roster["security_codemender"].model.model_id,
+            model_id=roster["security_codemender"].model.model_id,
+            thinking_level=roster["security_codemender"].model.thinking_level,
             description="Security & CodeMender SAIF 15-Risk auditor.",
             instruction=(
                 "You are the Security & CodeMender Agent. Query open findings via `spanner_audit_security_findings` "
@@ -204,9 +253,10 @@ def build_adk_agent_graph() -> dict[str, Any]:
         sub_agents.append(sec_agent)
 
     if "autonomous_coder" in roster:
-        coder_agent = LlmAgent(
+        coder_agent = _make_agent(
             name="autonomous_coder",
-            model=roster["autonomous_coder"].model.model_id,
+            model_id=roster["autonomous_coder"].model.model_id,
+            thinking_level=roster["autonomous_coder"].model.thinking_level,
             description="Autonomous Coding Agent producing SDD-aligned, PR-only implementation plans.",
             instruction=(
                 "You are the Autonomous Coding Agent. Verify applicable WAF/SAIF policies via "
@@ -218,9 +268,10 @@ def build_adk_agent_graph() -> dict[str, Any]:
         agents_map["autonomous_coder"] = coder_agent
         sub_agents.append(coder_agent)
 
-    orchestrator = LlmAgent(
+    orchestrator = _make_agent(
         name="orchestrator",
-        model=roster["orchestrator"].model.model_id,
+        model_id=roster["orchestrator"].model.model_id,
+        thinking_level=roster["orchestrator"].model.thinking_level,
         description="MECE Intent Router & AI-SDLC Session Coordinator.",
         instruction=(
             "You are the Enterprise AI-SDLC Root Orchestrator. Classify user requests into canonical MECE intents "
@@ -264,8 +315,17 @@ async def run_adk_turn(
     runner = Runner(agent=agent, app_name=app_name, session_service=session_service)
     content = types.Content(role="user", parts=[types.Part(text=in_verdict.sanitized_text)])
 
+    run_kwargs: dict[str, Any] = {"user_id": user_id, "session_id": session_id, "new_message": content}
+    try:
+        from google.adk.agents.run_config import RunConfig
+
+        max_steps = max(1, int(os.getenv("AGENT_MAX_STEPS", "25")))
+        run_kwargs["run_config"] = RunConfig(max_llm_calls=max_steps)
+    except (ImportError, ValueError, TypeError) as exc:
+        logger.debug("Skipping ADK RunConfig(max_llm_calls): %s", exc)
+
     final_chunks: list[str] = []
-    async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=content):
+    async for event in runner.run_async(**run_kwargs):
         if event.content and event.content.parts:
             for part in event.content.parts:
                 if getattr(part, "text", None):

@@ -88,54 +88,54 @@ All platform configuration is centralized in **one unified `.env` file** (`Share
 
 ### Parameter Reference
 
-#### 1. Profile, Organization & Regional Topology *(Default: Co-Located Singapore `asia-southeast1`)*
+#### 1. Profile & Regional Topology *(Default: Co-Located Singapore `asia-southeast1`)*
 | Variable | Default | Allowed Values / Notes |
 | :--- | :--- | :--- |
 | `TOOLKIT_PROFILE` | `standard` | `lite` \| `standard` \| `sovereign` (auto-enforces Pattern 1A + VPC-SC + CMEK when `sovereign`) |
-| `TOOLKIT_ORG_NAME` | `enterprise-org` | Organization label slug used across resource metadata & FinOps labels |
 | `ARTIFACT_REGISTRY_REPO` | `ai-sdlc-toolkit` | Regional Docker Artifact Registry repository name |
-| `GITHUB_REPO` | `org/ai-sdlc-toolkit` | Primary SCM repository identifier (`org/repo`) |
 | `GCP_REGION` | `asia-southeast1` | Primary region for Spanner, Cloud Run, Cloud Build, AR, KMS, Secrets & GCS |
-| `AI_REGION` | `asia-southeast1` | Region for Vertex AI `agent_runtime`, Sandboxes, Model Armor, DLP & Embeddings |
+| `AI_REGION` | `asia-southeast1` | Region for Vertex AI `agent_runtime`, Sandboxes, Model Armor & DLP |
 | `MODEL_LOCATION` | `global` | `global` (Gemini 4 Hydrogen/Neon) \| regional (e.g., `asia-southeast1` — auto-switches to `MODEL_REGIONAL_FALLBACK`) |
-| `REGISTRY_SKILLS_LOCATION` | `global` | `global` \| `us` \| `eu` (`us`/`eu` required for native Skill CMEK) |
-| `ENABLE_GKE_SANDBOX_ESCAPE_HATCH` | `false` | `true` \| `false` — ADR-04 toggle for strict single-country compute residency / >90 QPM |
 
-#### 2. Foundation Models & Agent Execution Budgets *(Default: All Gemini 4)*
+#### 2. Foundation Models, Thinking Levels & Agent Budgets *(Forwarded Live to `agent_runtime`)*
 | Variable | Default | Notes |
 | :--- | :--- | :--- |
-| `GOOGLE_GENAI_USE_ENTERPRISE` | `TRUE` | Enforces Vertex AI Enterprise API mode |
-| `MODEL_ORCHESTRATOR` / `THINKING_LEVEL_ORCHESTRATOR` | `gemini-4-hydrogen` / `LOW` | Root orchestrator & MECE intent router |
+| `MODEL_ORCHESTRATOR` / `THINKING_LEVEL_ORCHESTRATOR` | `gemini-4-hydrogen` / `LOW` | Root orchestrator & MECE intent router (`LOW` \| `MEDIUM` \| `HIGH` \| `XHIGH`) |
 | `MODEL_DEEP_REASONING` / `THINKING_LEVEL_DEEP` | `gemini-4-neon` / `HIGH` | Architect GraphRAG, CodeMender & independent code reviewer |
 | `MODEL_CODING_TOOL` / `THINKING_LEVEL_CODING` | `gemini-4-hydrogen` / `MEDIUM` | SDD Curator & inner `agy` coding harness |
-| `MODEL_EVAL_JUDGE` / `THINKING_LEVEL_EVAL` | `gemini-4-hydrogen` / `LOW` | Split single/multi-turn live eval judge |
+| `MODEL_EVAL_JUDGE` / `THINKING_LEVEL_EVAL` | `gemini-4-hydrogen` / `LOW` | Split single/multi-turn eval judge (`evals/run_eval.py`) |
 | `MODEL_REGIONAL_FALLBACK` | `gemini-4-argon` | Auto-selected if `MODEL_LOCATION != global` |
-| `MODEL_EMBEDDING` | `gemini-embedding-001` | 768-dim embedding model for Spanner `ScaNN` index |
-| `AGENT_MAX_STEPS` / `AGENT_MAX_FIX_ROUNDS` | `25` / `3` | Hard SAIF `DMS` loop bounds per session |
-| `AGENT_MAX_TOKENS_PER_SESSION` / `SANDBOX_EXEC_TIMEOUT_SEC` | `128000` / `300` | Token ceiling & gVisor process-group execution timeout |
+| `AGENT_MAX_STEPS` / `AGENT_MAX_FIX_ROUNDS` | `25` / `3` | Hard SAIF `DMS` loop bounds (`RunConfig.max_llm_calls` + fix rounds) |
+| `SANDBOX_EXEC_TIMEOUT_SEC` | `300` | gVisor process-group execution timeout (seconds) |
 
-#### 3. Zero-Trust Security, Ingress & Compliance Overlays
+#### 3. Zero-Trust Security, Compliance Overlays & Runtime Sizing *(Active Live)*
 | Variable | Default | Notes |
 | :--- | :--- | :--- |
-| `INGRESS_PATTERN` | `1B` | `1B` (Direct Cloud Run IAP/IAM) \| `1A` (Global ALB + Cloud Armor + IAP) \| `2` (OAuth2 + Cloud Armor) |
+| `INGRESS_PATTERN` | `1B` | `1B` (**Live:** Direct Cloud Run IAP/IAM) \| `1A` (Cloud Armor + internal LB ingress; full Global ALB/NEG **[Pending]**) \| `2` (**[Pending]**) |
 | `IAP_ALLOWED_PRINCIPALS` | `group:engineering@example.com` | Comma-separated `user:` / `group:` principals granted `roles/run.invoker` (**`allUsers` / `allAuthenticatedUsers` strictly rejected**) |
-| `ENABLE_VPC_SC` / `ENABLE_CMEK` | `false` / `false` | Auto-forced `true` when `TOOLKIT_PROFILE=sovereign` |
-| `ENABLE_SANDBOX_ZERO_EGRESS` | `false` | `false` = Standard Cloud NAT; `true` = sovereign allowlist-only egress |
-| `ENABLE_SEMANTIC_GOVERNANCE` | `false` | `false` = SSE streaming + 4-pt Model Armor/DLP; `true` = non-streaming NLC |
+| `ENABLE_CMEK` | `false` | Provisions KMS CMEK key; auto-forced `true` when `TOOLKIT_PROFILE=sovereign` |
 | `COMPLIANCE_OVERLAYS` | *(empty)* | Comma-separated: `pdpa,gdpr,hipaa,pci_dss,sox,iso27001` (rendered into `spanner/seed_effective.yaml` and automatically unioned with `config/customer_seed/seed_manifest.yaml` during Cloud Build) |
-
-#### 4. Spanner, Cloud Run, CI/CD, Feature Toggles, Secrets & FinOps
-| Variable | Default | Notes |
-| :--- | :--- | :--- |
-| `SPANNER_EDITION` / `SPANNER_SSD_TO_HDD_SPILL_DAYS` / `SPANNER_AUDIT_TTL_DAYS` | `ENTERPRISE` / `30` / `90` | Spanner edition, Locality Group tiering & `AuditEvents` row-deletion TTL |
+| `SPANNER_EDITION` | `ENTERPRISE` | `ENTERPRISE` \| `ENTERPRISE_PLUS` |
 | `CLOUD_RUN_CPU` / `CLOUD_RUN_MEMORY` / `MIDDLEWARE_CACHE_TTL_SEC` | `1` / `1Gi` / `60` | Cloud Run container limits & single-flight catalog cache TTL |
-| `SCM_PROVIDER` / `SCM_CONNECTION_NAME` | `github` / `ai-sdlc-scm-conn` | `github` \| `gitlab` \| `both` (Cloud Build 2nd Gen Connections) |
-| `NONPROD_BRANCH` / `PROD_BRANCH` | `main` / `prod` | Multi-branch promotion (`main` → reviewed PR → `prod`) |
 | `ENABLE_AGENT_AUTONOMOUS_CODER` | `true` | Enables Agent 4 (`autonomous_coder` / `coding-sandbox`) |
 | `ENABLE_AGENT_CODEMENDER` | `false` | Keep `false` until GCP project is allowlisted for `codemender-preview` (CI automatically runs `SAST_MODE=FALLBACK_STATIC` via Ruff Bandit `--select S`) |
 | `ENABLE_SPANNER_DUAL_PATH_WRITE` | `true` | `true` = Cloud Build + Agent 2 HITL `PROPOSED` writes; `false` = Cloud Build only |
-| `SECRET_NAME_SCM_TOKEN` / `SECRET_NAME_HITL_HMAC` | `ai-sdlc-scm-token` / `ai-sdlc-hitl-signing-key` | Secret Manager resource names (never raw secret values) |
-| `COST_CENTER` / `OWNER_TEAM` / `MONTHLY_BUDGET_USD` / `REGION_CFE_PCT` | `platform-engineering` / `platform-ai-sdlc` / `2000` / `58` | FinOps labels, budget threshold & GreenOps carbon-free energy % |
+| `SECRET_NAME_HITL_HMAC` | `ai-sdlc-hitl-signing-key` | Secret Manager base ID for HITL HMAC signing key (`<name>-<env>`, never raw secret values) |
+| `COST_CENTER` / `OWNER_TEAM` | `platform-engineering` / `platform-ai-sdlc` | FinOps resource labels across Cloud Run, Spanner, GCS & Model Armor |
+| `ALERT_NOTIFICATION_CHANNEL` | *(empty)* | Optional Cloud Monitoring notification channel ID attached to the Cloud Run P50 latency SLO alert policy |
+
+#### 4. Pending / Org-Managed Parameters *(Validated & Rendered; Terraform/Runtime Wiring Pending)*
+These parameters are validated by `config_schema.py` and rendered into downstream config files for org-level IaC/GitOps extension, but do **not** yet provision GCP resources automatically:
+
+| Variable(s) | Default | Status / Notes |
+| :--- | :--- | :--- |
+| `ENABLE_VPC_SC` | `false` | **[Pending / Org-Managed]** Auto-forced `true` in `sovereign`; VPC-SC perimeters require Org-level Access Context Manager IAM outside project Terraform. |
+| `ENABLE_SANDBOX_ZERO_EGRESS` / `ENABLE_GKE_SANDBOX_ESCAPE_HATCH` | `false` / `false` | **[Pending]** Sovereign allowlist-only Cloud NAT & ADR-04 GKE Autopilot escape-hatch Terraform modules. |
+| `MODEL_EMBEDDING` | `gemini-embedding-001` | **[Pending]** 768-dim embedding population in `spanner_sync.py` (Spanner `ScaNN` vector index already created). |
+| `SPANNER_SSD_TO_HDD_SPILL_DAYS` / `SPANNER_AUDIT_TTL_DAYS` | `30` / `90` | **[Pending]** Currently static (`30d` / `90 DAY`) in `spanner/ddl/01_sdlc_graph.sql`. |
+| `MONTHLY_BUDGET_USD` | `2000` | **[Pending / Org-Managed]** Requires Org Billing Account ID to provision `google_billing_budget`. |
+| `NONPROD_PROVISIONED_THROUGHPUT_GSUS` / `PROD_PROVISIONED_THROUGHPUT_GSUS` | `0` / `0` | **[Pending]** `0` = PayGo; Vertex AI Provisioned Throughput reservation resource pending. |
+| `SCM_PROVIDER`, `SCM_CONNECTION_NAME`, `GITHUB_REPO`, `NONPROD_BRANCH`, `PROD_BRANCH`, `SECRET_NAME_SCM_TOKEN` | `github` / `main` / `prod` | **[Pending]** Metadata for automated Cloud Build 2nd Gen GitHub/GitLab triggers (deploy via `deploy.sh` or external trigger today). |
 
 #### 5. Environment-Isolated Blocks (`NONPROD_*` and `PROD_*`)
 Every environment defines its own strictly isolated namespace (validated so Non-Prod and Prod can never collide):
@@ -143,7 +143,7 @@ Every environment defines its own strictly isolated namespace (validated so Non-
 - `*_SPANNER_PU` (`100` Non-Prod / `1000` Prod — must be valid Spanner increments: `100..900` by 100 or multiples of `1000`)
 - `*_SPANNER_SEED_DEMO` (`false` default; `PROD_SPANNER_SEED_DEMO=true` is hard-blocked)
 - `*_MIN_INSTANCES` (`0` Non-Prod scale-to-zero / `1` Prod warm) & `*_MAX_INSTANCES` (`3` / `10`)
-- `*_REQUIRE_KMS_SIGNATURE` (`true`), `*_PROVISIONED_THROUGHPUT_GSUS` (`0` PayGo default)
+- `*_REQUIRE_KMS_SIGNATURE` (`true`)
 - `*_MIDDLEWARE_SERVICE_NAME`, `*_HITL_SERVICE_NAME`, `*_AGENT_RESOURCE_NAME`
 
 ### How to Reconfigure & Redeploy

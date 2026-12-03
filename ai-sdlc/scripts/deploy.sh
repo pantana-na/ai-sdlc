@@ -176,7 +176,8 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
   done
 
   # Bootstrap Secret Manager secrets with initial version 1 BEFORE Cloud Run mounts them
-  HITL_SECRET="ai-sdlc-hitl-signing-key-${ENV_NAME}"
+  HITL_SECRET_BASE="$("${PYTHON_BIN}" -c "import json; print(json.load(open('${OUT_ROOT}/terraform/env/${ENV_NAME}.tfvars.json')).get('secret_name_hitl_hmac', 'ai-sdlc-hitl-signing-key'))")"
+  HITL_SECRET="${HITL_SECRET_BASE}-${ENV_NAME}"
   if ! gcloud secrets describe "${HITL_SECRET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
     gcloud secrets create "${HITL_SECRET}" \
       --project="${PROJECT_ID}" \

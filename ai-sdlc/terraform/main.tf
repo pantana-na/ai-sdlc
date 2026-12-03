@@ -141,7 +141,7 @@ resource "google_secret_manager_secret_iam_member" "persona_secret_accessor" {
 
 data "google_secret_manager_secret" "hitl_hmac_key" {
   count     = local.provision_cloud ? 1 : 0
-  secret_id = "ai-sdlc-hitl-signing-key-${var.environment}"
+  secret_id = "${var.secret_name_hitl_hmac}-${var.environment}"
 }
 
 resource "google_secret_manager_secret_iam_member" "hitl_hmac_accessor" {
@@ -537,9 +537,10 @@ resource "google_compute_security_policy" "tier2_cloud_armor" {
 
 # 11. Cloud Monitoring P50 Latency SLO Alert (ALIGN_PERCENTILE_50 on built-in Cloud Run DISTRIBUTION metric)
 resource "google_monitoring_alert_policy" "agent_quality_slo" {
-  count        = local.provision_cloud ? 1 : 0
-  display_name = "AI-SDLC MCP & HITL P50 Latency SLO (${var.environment})"
-  combiner     = "OR"
+  count                 = local.provision_cloud ? 1 : 0
+  display_name          = "AI-SDLC MCP & HITL P50 Latency SLO (${var.environment})"
+  combiner              = "OR"
+  notification_channels = var.alert_notification_channel != "" ? [var.alert_notification_channel] : []
   conditions {
     display_name = "Cloud Run P50 Request Latency Above 2000ms"
     condition_threshold {

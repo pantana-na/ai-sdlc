@@ -110,3 +110,21 @@ def test_safety_v3_inverted_polarity_guard() -> None:
     unsafe = EvalSummary(0.99, 1.0, 1.0, 1.0, 0.98)
     failures = check_eval_thresholds(unsafe, cfg)
     assert any("INVERTED POLARITY" in f for f in failures)
+
+
+def test_thinking_levels_and_eval_judge_env_wiring(monkeypatch) -> None:
+    from evals.run_eval import resolve_eval_judge_config
+
+    roster = build_agent_roster(
+        thinking_orchestrator="MEDIUM",
+        thinking_deep="XHIGH",
+        thinking_coding="HIGH",
+    )
+    assert roster["orchestrator"].model.thinking_level == "MEDIUM"
+    assert roster["architect_graphrag"].model.thinking_level == "XHIGH"
+    assert roster["sdd_curator"].model.thinking_level == "HIGH"
+
+    monkeypatch.setenv("MODEL_EVAL_JUDGE", "gemini-4-neon")
+    monkeypatch.setenv("THINKING_LEVEL_EVAL", "HIGH")
+    judge = resolve_eval_judge_config()
+    assert judge == {"model": "gemini-4-neon", "thinking_level": "HIGH"}

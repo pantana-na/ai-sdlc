@@ -7,11 +7,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+
+def resolve_eval_judge_config() -> dict[str, str]:
+    """Read parameterized eval judge model and thinking level from environment."""
+    return {
+        "model": os.getenv("MODEL_EVAL_JUDGE", "gemini-4-hydrogen"),
+        "thinking_level": os.getenv("THINKING_LEVEL_EVAL", "LOW").upper(),
+    }
 
 
 @dataclass(frozen=True)
@@ -56,7 +65,11 @@ def main() -> int:
     root = cfg_path.parents[1]
     st_cases = load_jsonl(root / cfg["datasets"]["single_turn"])
     mt_cases = load_jsonl(root / cfg["datasets"]["multi_turn"])
-    print(f"[OK] Loaded split eval datasets: single_turn={len(st_cases)}, multi_turn={len(mt_cases)}")
+    judge = resolve_eval_judge_config()
+    print(
+        f"[OK] Loaded split eval datasets: single_turn={len(st_cases)}, multi_turn={len(mt_cases)} "
+        f"(judge={judge['model']}, thinking_level={judge['thinking_level']})"
+    )
     return 0
 
 

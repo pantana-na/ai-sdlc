@@ -12,7 +12,6 @@ substitutions:
   _GCP_REGION: "asia-southeast1"
   _AI_REGION: "asia-southeast1"
   _MODEL_LOCATION: "global"
-  _REGISTRY_SKILLS_LOCATION: "global"
   _TOOLKIT_PROFILE: "standard"
   _ARTIFACT_REGISTRY_REPO: "ai-sdlc-toolkit"
   _DEPLOYMENT_ID: "ai-sdlc-toolkit-nonprod"
@@ -210,7 +209,7 @@ steps:
     args:
       - "-ceu"
       - |
-        pip install --no-cache-dir --quiet google-auth requests
+        pip install --no-cache-dir --quiet google-auth requests pyyaml
         AGENT_DIGEST="$$(cat /workspace/.agent_digest)"
         HITL_URL="$$(cat /workspace/.hitl_url 2>/dev/null || true)"
         python3 scripts/deploy_agent_runtime.py \
@@ -219,6 +218,7 @@ steps:
           --display-name "${_AGENT_RESOURCE_NAME}" \
           --image-uri "$${AGENT_DIGEST}" \
           --service-account "ai-sdlc-agent-${_ENVIRONMENT}@${_GCP_PROJECT}.iam.gserviceaccount.com" \
+          --manifest agents/agents-cli-manifest.yaml \
           --env "GCP_PROJECT=${_GCP_PROJECT}" \
           --env "AI_REGION=${_AI_REGION}" \
           --env "MODEL_LOCATION=${_MODEL_LOCATION}" \
@@ -292,7 +292,7 @@ steps:
         echo "===================================================================="
         echo "DEPLOYMENT VERIFIED (${_ENVIRONMENT} @ ${_GCP_PROJECT} / ${_GCP_REGION})"
         echo "Profile: ${_TOOLKIT_PROFILE} | AI Region: ${_AI_REGION} | Models: ${_MODEL_LOCATION}"
-        echo "Agent Runtime: $${AGENT_ENGINE_RES} (CodeMender=${_ENABLE_CODEMENDER}, Coder=${_ENABLE_AUTONOMOUS_CODER}, KMS=${_REQUIRE_KMS_SIGNATURE}, SkillsLoc=${_REGISTRY_SKILLS_LOCATION})"
+        echo "Agent Runtime: $${AGENT_ENGINE_RES} (CodeMender=${_ENABLE_CODEMENDER}, Coder=${_ENABLE_AUTONOMOUS_CODER}, KMS=${_REQUIRE_KMS_SIGNATURE})"
         echo "Unified MCP Facade URL: $${MW_URL}/mcp"
         echo "HITL Policy Gate URL:   $${HITL_URL}"
         echo "Wire your IDE:"

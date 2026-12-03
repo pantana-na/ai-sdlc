@@ -140,7 +140,12 @@ def main() -> int:
     parser.add_argument("--display-name", required=True)
     parser.add_argument("--image-uri", required=True)
     parser.add_argument("--service-account", required=True)
-    parser.add_argument("--env", action="append", default=[], help="KEY=VALUE env var (repeatable)")
+    parser.add_argument(
+        "--manifest",
+        default="",
+        help="Optional agents-cli-manifest.yaml whose env: map seeds runtime environment variables",
+    )
+    parser.add_argument("--env", action="append", default=[], help="KEY=VALUE env var (repeatable, overrides manifest)")
     parser.add_argument("--out-file", default="", help="Optional path to write deployed resource name")
     args = parser.parse_args()
 
@@ -149,6 +154,16 @@ def main() -> int:
         "GOOGLE_CLOUD_LOCATION": "global",
         "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY": "true",
     }
+    if args.manifest:
+        manifest_path = Path(args.manifest)
+        if manifest_path.exists():
+            import yaml
+
+            doc = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+            for k, v in (doc.get("env") or {}).items():
+                key = str(k).strip()
+                if key and key != "GOOGLE_CLOUD_PROJECT" and v is not None and str(v) != "":
+                    env_map[key] = str(v)
     for pair in args.env:
         if "=" in pair:
             k, v = pair.split("=", 1)

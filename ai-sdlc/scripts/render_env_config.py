@@ -35,11 +35,9 @@ def build_tfvars(settings: ToolkitSettings, env_cfg: EnvironmentConfig) -> dict[
         "deployment_id": env_cfg.deployment_id,
         "project_id": env_cfg.gcp_project,
         "toolkit_profile": settings.toolkit_profile,
-        "org_name": settings.toolkit_org_name,
         "gcp_region": settings.gcp_region,
         "ai_region": settings.ai_region,
         "model_location": settings.model_location,
-        "registry_skills_location": settings.registry_skills_location,
         "artifact_registry_repo": settings.artifact_registry_repo,
         "spanner_instance_name": env_cfg.spanner_instance,
         "spanner_database_name": env_cfg.spanner_database,
@@ -60,7 +58,6 @@ def build_tfvars(settings: ToolkitSettings, env_cfg: EnvironmentConfig) -> dict[
         "enable_vpc_sc": settings.enable_vpc_sc,
         "enable_cmek": settings.enable_cmek,
         "enable_sandbox_zero_egress": settings.enable_sandbox_zero_egress,
-        "enable_semantic_governance": settings.enable_semantic_governance,
         "enable_gke_sandbox_escape_hatch": settings.enable_gke_sandbox_escape_hatch,
         "enable_agent_autonomous_coder": settings.enable_agent_autonomous_coder,
         "enable_agent_codemender": settings.enable_agent_codemender,
@@ -74,9 +71,9 @@ def build_tfvars(settings: ToolkitSettings, env_cfg: EnvironmentConfig) -> dict[
             "owner": settings.owner_team,
             "cost_center": settings.cost_center,
         },
+        "secret_name_hitl_hmac": settings.secret_name_hitl_hmac,
         "monthly_budget_usd": settings.monthly_budget_usd,
         "alert_notification_channel": settings.alert_notification_channel,
-        "region_cfe_pct": settings.region_cfe_pct,
     }
 
 
@@ -98,7 +95,6 @@ def build_cloudbuild_substitutions(settings: ToolkitSettings, env_cfg: Environme
         "_HITL_SERVICE": env_cfg.hitl_service_name,
         "_AGENT_RESOURCE_NAME": env_cfg.agent_resource_name,
         "_REQUIRE_KMS_SIGNATURE": str(env_cfg.require_kms_signature).lower(),
-        "_REGISTRY_SKILLS_LOCATION": settings.registry_skills_location,
         "_ENABLE_AUTONOMOUS_CODER": str(settings.enable_agent_autonomous_coder).lower(),
         "_ENABLE_CODEMENDER": str(settings.enable_agent_codemender).lower(),
     }
@@ -113,7 +109,6 @@ def build_agents_manifest(settings: ToolkitSettings) -> dict[str, Any]:
         "deployment_target": "agent_runtime",
         "base_template": "adk",
         "env": {
-            "GOOGLE_GENAI_USE_ENTERPRISE": "TRUE" if settings.google_genai_use_enterprise else "FALSE",
             "GCP_REGION": settings.gcp_region,
             "AI_REGION": settings.ai_region,
             "MODEL_LOCATION": settings.model_location,
@@ -129,9 +124,7 @@ def build_agents_manifest(settings: ToolkitSettings) -> dict[str, Any]:
             "MODEL_EMBEDDING": settings.model_embedding,
             "AGENT_MAX_STEPS": str(settings.agent_max_steps),
             "AGENT_MAX_FIX_ROUNDS": str(settings.agent_max_fix_rounds),
-            "AGENT_MAX_TOKENS_PER_SESSION": str(settings.agent_max_tokens_per_session),
             "SANDBOX_EXEC_TIMEOUT_SEC": str(settings.sandbox_exec_timeout_sec),
-            "ENABLE_SEMANTIC_GOVERNANCE": str(settings.enable_semantic_governance).lower(),
             "ENABLE_AGENT_AUTONOMOUS_CODER": str(settings.enable_agent_autonomous_coder).lower(),
             "ENABLE_AGENT_CODEMENDER": str(settings.enable_agent_codemender).lower(),
             "ENABLE_SPANNER_DUAL_PATH_WRITE": str(settings.enable_spanner_dual_path_write).lower(),
@@ -182,7 +175,6 @@ def render_all(settings: ToolkitSettings, output_root: Path) -> dict[str, Path]:
     ide_wiring_path = scripts_dir / "ide-wiring.json"
     ide_wiring = {
         "toolkit_profile": settings.toolkit_profile,
-        "org_name": settings.toolkit_org_name,
         "ingress_pattern": settings.ingress_pattern,
         "unified_mcp_protocol_version": "2025-03-26",
         "environments": {

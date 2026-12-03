@@ -11,7 +11,6 @@ variable "toolkit_profile" {
     error_message = "toolkit_profile must be lite, standard, or sovereign."
   }
 }
-variable "org_name" { type = string }
 variable "gcp_region" {
   type    = string
   default = "asia-southeast1"
@@ -21,10 +20,6 @@ variable "ai_region" {
   default = "asia-southeast1"
 }
 variable "model_location" {
-  type    = string
-  default = "global"
-}
-variable "registry_skills_location" {
   type    = string
   default = "global"
 }
@@ -76,10 +71,6 @@ variable "enable_sandbox_zero_egress" {
   type    = bool
   default = false
 }
-variable "enable_semantic_governance" {
-  type    = bool
-  default = false
-}
 variable "enable_gke_sandbox_escape_hatch" {
   type    = bool
   default = false
@@ -112,13 +103,13 @@ variable "scm_provider" { type = string }
 variable "scm_connection_name" { type = string }
 variable "labels" { type = map(string) }
 variable "monthly_budget_usd" { type = number }
+variable "secret_name_hitl_hmac" {
+  type    = string
+  default = "ai-sdlc-hitl-signing-key"
+}
 variable "alert_notification_channel" {
   type    = string
   default = ""
-}
-variable "region_cfe_pct" {
-  type    = number
-  default = 58
 }
 
 variable "middleware_image_digest" {

@@ -99,17 +99,14 @@ class EnvironmentConfig(BaseModel):
 
 class ToolkitSettings(BaseModel):
     toolkit_profile: Literal["lite", "standard", "sovereign"] = "standard"
-    toolkit_org_name: str = Field(default="enterprise-org", min_length=2, max_length=64)
     artifact_registry_repo: str = Field(default="ai-sdlc-toolkit", min_length=2, max_length=63)
     github_repo: str = Field(default="org/ai-sdlc-toolkit", min_length=3)
 
     gcp_region: str = "asia-southeast1"
     ai_region: str = "asia-southeast1"
     model_location: str = "global"
-    registry_skills_location: str = "global"
     enable_gke_sandbox_escape_hatch: bool = False
 
-    google_genai_use_enterprise: bool = True
     model_orchestrator: str = "gemini-4-hydrogen"
     thinking_level_orchestrator: Literal["LOW", "MEDIUM", "HIGH", "XHIGH"] = "LOW"
     model_deep_reasoning: str = "gemini-4-neon"
@@ -123,14 +120,12 @@ class ToolkitSettings(BaseModel):
 
     agent_max_steps: int = Field(default=25, ge=1, le=100)
     agent_max_fix_rounds: int = Field(default=3, ge=1, le=10)
-    agent_max_tokens_per_session: int = Field(default=128000, ge=4096, le=2000000)
     sandbox_exec_timeout_sec: int = Field(default=300, ge=30, le=900)
 
     ingress_pattern: Literal["1A", "1B", "2"] = "1B"
     enable_vpc_sc: bool = False
     enable_cmek: bool = False
     enable_sandbox_zero_egress: bool = False
-    enable_semantic_governance: bool = False
     iap_allowed_principals: str = Field(min_length=3)
     compliance_overlays: list[str] = Field(default_factory=list)
 
@@ -156,7 +151,6 @@ class ToolkitSettings(BaseModel):
     owner_team: str = "platform-ai-sdlc"
     monthly_budget_usd: int = Field(default=2000, ge=50)
     alert_notification_channel: str = ""
-    region_cfe_pct: int = Field(default=58, ge=0, le=100)
 
     nonprod: EnvironmentConfig
     prod: EnvironmentConfig
@@ -254,15 +248,12 @@ class ToolkitSettings(BaseModel):
         )
         return cls(
             toolkit_profile=env.get("TOOLKIT_PROFILE", "standard"),  # type: ignore[arg-type]
-            toolkit_org_name=env.get("TOOLKIT_ORG_NAME", "enterprise-org"),
             artifact_registry_repo=env.get("ARTIFACT_REGISTRY_REPO", "ai-sdlc-toolkit"),
             github_repo=env.get("GITHUB_REPO", "org/ai-sdlc-toolkit"),
             gcp_region=env.get("GCP_REGION", "asia-southeast1"),
             ai_region=env.get("AI_REGION", "asia-southeast1"),
             model_location=env.get("MODEL_LOCATION", "global"),
-            registry_skills_location=env.get("REGISTRY_SKILLS_LOCATION", "global"),
             enable_gke_sandbox_escape_hatch=_parse_bool(env.get("ENABLE_GKE_SANDBOX_ESCAPE_HATCH", "false")),
-            google_genai_use_enterprise=_parse_bool(env.get("GOOGLE_GENAI_USE_ENTERPRISE", "TRUE"), True),
             model_orchestrator=env.get("MODEL_ORCHESTRATOR", "gemini-4-hydrogen"),
             thinking_level_orchestrator=env.get("THINKING_LEVEL_ORCHESTRATOR", "LOW"),  # type: ignore[arg-type]
             model_deep_reasoning=env.get("MODEL_DEEP_REASONING", "gemini-4-neon"),
@@ -275,13 +266,11 @@ class ToolkitSettings(BaseModel):
             model_embedding=env.get("MODEL_EMBEDDING", "gemini-embedding-001"),
             agent_max_steps=int(env.get("AGENT_MAX_STEPS", "25")),
             agent_max_fix_rounds=int(env.get("AGENT_MAX_FIX_ROUNDS", "3")),
-            agent_max_tokens_per_session=int(env.get("AGENT_MAX_TOKENS_PER_SESSION", "128000")),
             sandbox_exec_timeout_sec=int(env.get("SANDBOX_EXEC_TIMEOUT_SEC", "300")),
             ingress_pattern=env.get("INGRESS_PATTERN", "1B"),  # type: ignore[arg-type]
             enable_vpc_sc=_parse_bool(env.get("ENABLE_VPC_SC", "false")),
             enable_cmek=_parse_bool(env.get("ENABLE_CMEK", "false")),
             enable_sandbox_zero_egress=_parse_bool(env.get("ENABLE_SANDBOX_ZERO_EGRESS", "false")),
-            enable_semantic_governance=_parse_bool(env.get("ENABLE_SEMANTIC_GOVERNANCE", "false")),
             iap_allowed_principals=req("IAP_ALLOWED_PRINCIPALS"),
             compliance_overlays=overlays,
             spanner_edition=env.get("SPANNER_EDITION", "ENTERPRISE"),  # type: ignore[arg-type]
@@ -303,7 +292,6 @@ class ToolkitSettings(BaseModel):
             owner_team=env.get("OWNER_TEAM", "platform-ai-sdlc"),
             monthly_budget_usd=int(env.get("MONTHLY_BUDGET_USD", "2000")),
             alert_notification_channel=env.get("ALERT_NOTIFICATION_CHANNEL", ""),
-            region_cfe_pct=int(env.get("REGION_CFE_PCT", "58")),
             nonprod=nonprod,
             prod=prod,
         )
