@@ -1,11 +1,20 @@
-# Python
+# Python & Packaging
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.egg-info/
 .venv/
 env/
 venv/
+
+# Test, Lint & Fuzzing Caches
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.mypy_cache/
+.coverage
+htmlcov/
 
 # Environment Variables & Secrets
 .env
@@ -19,14 +28,33 @@ build/
 .npm
 *.log
 
-# OS & IDE
+# OS, IDE & Local Temp Files Outside ai-sdlc/
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+*.tmp
+*.bak
+.cache/
+scratch/
 
 # Terraform
 *.tfstate
 *.tfstate.*
 .terraform/
 .terraform.lock.hcl
+
+# Reference Workshops & Local Root-Only Artifacts (Leading `/` preserves `ai-sdlc/_agents/` & `ai-sdlc/AGENTS.md`)
+/reference/
+/_agents/
+/AGENTS.md
+/docs/
+/specs/
+
+# Generated / Rendered Deployment Artifacts (Compiled Deterministically from `.env` & `tools.yaml`)
+ai-sdlc/terraform/env/*.tfvars.json
+ai-sdlc/ci/substitutions.*.json
+ai-sdlc/scripts/ide-wiring.json
+ai-sdlc/spanner/seed_effective.yaml
+ai-sdlc/agents/agents-cli-manifest.yaml
+ai-sdlc/services/mcp_toolbox/personas/

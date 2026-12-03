@@ -1,0 +1,2 @@
+{"id":"mt-001","category":"hitl_adr_proposal","turns":["Draft ADR-099 to adopt Direct Cloud Run IAP","Confirmed: approve ADR-099 with signed HITL token"],"expected_tool":"propose_adr_draft","requires_hitl":true}
+{"id":"mt-002","category":"codemender_fix_gate","turns":["Run CodeMender scan on services/","Apply cm fix for CM-001 with signed HITL approval"],"expected_tool":"run_codemender_audit","requires_hitl":true}

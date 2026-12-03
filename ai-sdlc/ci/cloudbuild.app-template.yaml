@@ -1,0 +1,49 @@
+# =============================================================================
+# Customer Application Repo CI/CD Template (`ci/cloudbuild.app-template.yaml`)
+# Drop into any customer GitHub or GitLab repo as `cloudbuild.yaml` and wire
+# via Cloud Build 2nd Gen Connections.
+# =============================================================================
+
+substitutions:
+  _ENVIRONMENT: "nonprod"
+  _GCP_PROJECT: "customer-project-nonprod"
+  _GCP_REGION: "asia-southeast1"
+  _AI_REGION: "asia-southeast1"
+  _TOOLKIT_MCP_URL: "https://ai-sdlc-mcp-middleware.run.app/mcp"
+  _SERVICE_NAME: "customer-app-service"
+
+options:
+  requestedVerifyOption: VERIFIED
+  logging: CLOUD_LOGGING_ONLY
+  defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET
+
+steps:
+  - id: "1-sdd-gate-unit-and-pbt"
+    name: "python:3.12-slim-bookworm"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        python3 _agents/skills/ai_sdlc/scripts/validate_sdlc_gate.py --phase execution
+        pytest -v
+
+  - id: "2-codemender-pr-sast-gate"
+    name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        if command -v cm >/dev/null 2>&1; then
+          cm find . -y --bypass-warning
+        fi
+
+  - id: "3-post-merge-spanner-graph-sync"
+    name: "python:3.12-slim-bookworm"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        echo "[Spanner Sync] Syncing updated specs/, ADRs, and CodeMender findings into governing SdlcGraph"
+        if [[ -f "spanner/sync/spanner_sync.py" ]]; then
+          python3 spanner/sync/spanner_sync.py --specs-dir specs --env "${_ENVIRONMENT}"
+        fi

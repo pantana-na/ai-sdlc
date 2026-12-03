@@ -1,0 +1,11 @@
+services: []
+# Example:
+# - service_id: "svc-core-api"
+#   service_name: "Core Customer API"
+#   tier: "TIER_1"
+#   criticality: "HIGH"
+#   owner_id: "team-platform"
+#   sla_target_pct: 99.9
+#   domain: "core"
+#   lifecycle_status: "ACTIVE"
+#   description: "Primary customer-facing REST API."

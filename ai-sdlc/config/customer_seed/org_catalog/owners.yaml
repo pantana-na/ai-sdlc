@@ -1,0 +1,10 @@
+owners: []
+# Example:
+# - owner_id: "team-platform"
+#   team_name: "Platform Engineering"
+#   org_unit: "Core Infrastructure"
+#   slack_channel: "#platform-eng"
+#   email: "platform-eng@customer.example"
+#   oncall_pager: "pd-platform@customer.example"
+#   clearance_tier: "STANDARD"
+#   escalation_lead: "Platform Tech Lead"

@@ -1,0 +1,13 @@
+overlay: sox
+framework: "SOX Section 404"
+requirements:
+  - req_id: "OVERLAY-SOX-01"
+    framework: "SOX"
+    title: "Separation of Duties & PR-Only Production Change Control"
+    severity: "CRITICAL"
+    description: "No single engineer or AI agent may author and merge changes to prod; enforce independent code review, externalized HITL approval, and immutable audit trails."
+  - req_id: "OVERLAY-SOX-02"
+    framework: "SOX"
+    title: "Idempotent Financial Transactions & Reconcilable Ledger Trails"
+    severity: "CRITICAL"
+    description: "All financial mutations must enforce X-Idempotency-Key deduplication, deterministic backend policy caps, and WORM audit retention."

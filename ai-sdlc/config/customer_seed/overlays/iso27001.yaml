@@ -1,0 +1,13 @@
+overlay: iso27001
+framework: "ISO/IEC 27001"
+requirements:
+  - req_id: "OVERLAY-ISO27001-01"
+    framework: "ISO 27001"
+    title: "Least-Privilege Access Control & Cryptographic Supply Chain"
+    severity: "HIGH"
+    description: "Enforce per-resource least-privilege IAM, zero exported SA JSON keys, SLSA Level 3 provenance, and Cloud KMS P-256 verification on all distributed agent skills."
+  - req_id: "OVERLAY-ISO27001-02"
+    framework: "ISO 27001"
+    title: "Continuous Vulnerability Management & Incident RCA"
+    severity: "HIGH"
+    description: "Run automated CodeMender SAST and Artifact Analysis CVE gates on every release and log structured 4-Step RCA records for defects."

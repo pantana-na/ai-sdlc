@@ -1,0 +1,10 @@
+# Pre-Bootstrap Customer Governance & Knowledge Seed Manifest
+# Edit this file BEFORE running `./scripts/deploy.sh` or merge via PR for Day-2 Cloud Build sync.
+# Validate anytime with: `python3 scripts/validate_seed.py --seed-dir config/customer_seed`
+
+schema_version: "1.0"
+include_waf_saif_baseline: true          # Loads WAF-01..06, SAIF-DP..RAC, GOV-R01..R13 (Zero fake org data)
+compliance_overlays: []                  # Optional: [pdpa, gdpr, hipaa, pci_dss, sox, iso27001]
+seed_demo: false                         # Opt-in Non-Prod demo graph ONLY (hard-blocked in prod)
+custom_policies_dir: "custom_policies"   # Markdown/YAML corporate architecture & security policies
+org_catalog_dir: "org_catalog"           # Optional pre-existing Owners, Services, Apis, Adrs

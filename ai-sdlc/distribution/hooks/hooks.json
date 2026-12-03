@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "name": "ai-sdlc-fail-closed-policy-guard",
+        "command": "python3",
+        "args": ["./distribution/hooks/policy_guard.py"],
+        "timeout_ms": 5000
+      }
+    ]
+  }
+}

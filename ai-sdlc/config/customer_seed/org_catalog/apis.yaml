@@ -1,0 +1,12 @@
+apis: []
+# Example:
+# - api_id: "api-core-health-v1"
+#   service_id: "svc-core-api"
+#   http_method: "GET"
+#   http_path: "/api/v1/health"
+#   api_version: "v1"
+#   lifecycle_status: "ACTIVE"
+#   criticality: "MEDIUM"
+#   is_public: false
+#   latency_budget_ms: 200
+#   description: "Health readiness endpoint."

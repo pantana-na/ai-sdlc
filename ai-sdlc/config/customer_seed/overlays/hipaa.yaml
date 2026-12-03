@@ -1,0 +1,13 @@
+overlay: hipaa
+framework: "HIPAA (Health Insurance Portability and Accountability Act)"
+requirements:
+  - req_id: "OVERLAY-HIPAA-01"
+    framework: "HIPAA"
+    title: "PHI Protection, CMEK & VPC-SC Isolation"
+    severity: "CRITICAL"
+    description: "Protected Health Information (PHI) workloads must enable Tier-2 Sovereign profile (VPC-SC, Cloud KMS CMEK, Pattern 1A ALB+Cloud Armor+IAP) and Cloud DLP PHI de-identification."
+  - req_id: "OVERLAY-HIPAA-02"
+    framework: "HIPAA"
+    title: "Immutable PHI Access Audit Logging"
+    severity: "CRITICAL"
+    description: "Enable ADMIN_READ and DATA_READ Cloud Audit Logs routed to a WORM-locked Cloud Logging bucket."

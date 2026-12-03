@@ -1,0 +1,18 @@
+overlay: pdpa
+framework: "PDPA (Personal Data Protection Act)"
+requirements:
+  - req_id: "OVERLAY-PDPA-01"
+    framework: "PDPA"
+    title: "Personal Data Minimization & DLP Tokenization Prior to AI Processing"
+    severity: "CRITICAL"
+    description: "All personal data must be classified and tokenized via Cloud DLP before entering LLM prompts, context caches, session stores, or logs."
+  - req_id: "OVERLAY-PDPA-02"
+    framework: "PDPA"
+    title: "Data Residency & Cross-Border Transfer Governance"
+    severity: "HIGH"
+    description: "Enforce constraints/gcp.resourceLocations for primary personal data stores and document any cross-region AI inference with Zero Data Retention ADRs."
+  - req_id: "OVERLAY-PDPA-03"
+    framework: "PDPA"
+    title: "Data Subject Erasure & Storage TTL Hygiene"
+    severity: "HIGH"
+    description: "All personal data tables and cold logs must enforce bounded retention TTLs or crypto-shredding erasure workflows."

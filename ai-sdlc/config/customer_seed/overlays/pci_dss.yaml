@@ -1,0 +1,13 @@
+overlay: pci_dss
+framework: "PCI-DSS 4.0"
+requirements:
+  - req_id: "OVERLAY-PCI-01"
+    framework: "PCI-DSS 4.0"
+    title: "Cardholder Data Tokenization & Zero Raw PAN in AI Context"
+    severity: "CRITICAL"
+    description: "Prohibit raw PAN/CVV outside isolated card vaults; enforce Cloud DLP PAN inspection and tokenization on all agent ingress/egress callbacks."
+  - req_id: "OVERLAY-PCI-02"
+    framework: "PCI-DSS 4.0"
+    title: "Strict Perimeter Segmentation & L7 WAF"
+    severity: "CRITICAL"
+    description: "Mandate Pattern 1A (Global External ALB + Cloud Armor OWASP WAF + IAP), VPC-SC, HSM CMEK, and pre-deploy CodeMender SAST zero High/Critical gate."

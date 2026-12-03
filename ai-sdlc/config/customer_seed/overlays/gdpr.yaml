@@ -1,0 +1,13 @@
+overlay: gdpr
+framework: "GDPR (General Data Protection Regulation)"
+requirements:
+  - req_id: "OVERLAY-GDPR-01"
+    framework: "GDPR"
+    title: "Lawful Basis, Purpose Limitation & EU Data Residency"
+    severity: "CRITICAL"
+    description: "Enforce EU regional pinning for customer personal data and prohibit unauthorized training data retention (SAIF UTD)."
+  - req_id: "OVERLAY-GDPR-02"
+    framework: "GDPR"
+    title: "Right to Erasure & Automated Decision Explainability"
+    severity: "HIGH"
+    description: "Maintain immutable audit trails of AI-assisted decisions and support deterministic personal data deletion across sessions and memory stores."
