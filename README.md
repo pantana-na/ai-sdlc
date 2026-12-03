@@ -21,32 +21,50 @@ A self-contained, industry-agnostic, region-parameterized **AI-Driven Software D
 
 ---
 
-## Quickstart: Brand-New Project Deploy & IDE Wiring
+## Quickstart: Platform Admin Deploy vs. Fresh Developer Laptop
 
+### A. Platform Admin — Deploy Once into GCP (Brand-New or Existing Project)
 ```bash
 cd ai-sdlc
 
 # 1. Configure centralized .env (set NONPROD_GCP_PROJECT, IAP_ALLOWED_PRINCIPALS, etc.)
 cp .env.example .env
 
-# 2. Deploy to a brand-new or existing GCP project (auto-enables all 22 GCP APIs,
-#    bootstraps Artifact Registry & Infra Manager IAM, runs Cloud Build SLSA L3 + Spanner DDL/Sync)
+# 2. Deploy (auto-enables all 23 GCP APIs, bootstraps AR/KMS/IAM, runs Cloud Build SLSA L3 + Spanner DDL/Sync)
 ./scripts/deploy.sh --env nonprod --dry-run
 ./scripts/deploy.sh --env nonprod
+```
 
-# 3. Start authenticated Zero-Trust proxy to your live deployed Unified MCP Gateway (/mcp)
+### B. Fresh Developer Laptop — Wire Your IDE (No Admin Setup or `.env` Required)
+> **Prerequisite:** Ask your Platform Admin to add your Google account/group to `IAP_ALLOWED_PRINCIPALS` (`roles/run.invoker` only) and share your `PROJECT_ID`, `REGION`, and `LIVE_MCP_URL`.
+
+```bash
+# 1. Authenticate your corporate Google account (requires gcloud CLI & Python 3.11+)
+gcloud auth login
+
+# 2. Clone the toolkit repo (no .env or deploy.sh needed)
+git clone https://github.com/pantana-na/ai-sdlc.git
+cd ai-sdlc/ai-sdlc
+
+# 3. Install rules, 10 skills, auto-registered PreToolUse hooks & MCP config globally ONCE (--scope user)
+#    and immediately verify live auth + /health + all 8 MCP tools:
+./scripts/wire-ide.sh \
+  --scope user \
+  --ide all \
+  --mcp-url "https://<YOUR_MIDDLEWARE_SERVICE_URL>/mcp" \
+  --verify
+
+# 4. (Optional — for IDEs that connect over a local authenticated tunnel instead of direct OIDC)
 gcloud run services proxy ai-sdlc-mcp-middleware-nonprod \
-  --project=<YOUR_GCP_PROJECT> --region=asia-southeast1 --port=8080
+  --project=<PROJECT_ID> --region=<REGION> --port=8080
+./scripts/wire-ide.sh --scope user --ide all --use-proxy --verify
+```
 
-# 4. Wire customer IDEs (auto-discovers live Cloud Run URL, auto-registers PreToolUse hooks,
-#    merges AGENTS.md non-destructively, and verifies live /health + MCP tools/list!)
-./scripts/wire-ide.sh --scope user --ide all --env nonprod --verify
-# Or wire a specific team repository via local authenticated proxy (--upgrade / --uninstall supported):
-./scripts/wire-ide.sh --scope repo --target-dir /path/to/customer-repo --ide all --use-proxy --verify
-
-# 5. Run full local verification (47 Unit + Hypothesis PBT tests + ruff with Bandit S-rules)
+### C. Local Verification (51 Unit + Hypothesis PBT Tests + Ruff Bandit)
+```bash
+cd ai-sdlc
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/pytest -v && .venv/bin/ruff check scripts/ spanner/ services/ agents/ sandboxes/ distribution/ evals/ tests/
 ```
 
-See **[`ai-sdlc/README.md`](./ai-sdlc/README.md)** (including step-by-step live IDE verification & OIDC token tests) and **[`ai-sdlc/AGENTS.md`](./ai-sdlc/AGENTS.md)** for complete operational details.
+See **[`ai-sdlc/README.md`](./ai-sdlc/README.md)** (complete Fresh Developer Laptop Onboarding guide, IDE config table, `--upgrade`/`--uninstall`, and OIDC tests) and **[`ai-sdlc/AGENTS.md`](./ai-sdlc/AGENTS.md)** for full details.

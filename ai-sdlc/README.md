@@ -45,65 +45,120 @@ Optionally customize pre-bootstrap policies & org catalog before deploying:
 
 ---
 
-## 3. Wiring Your IDE to the Live Deployed Environment
+## 3. Fresh Developer Laptop Onboarding (No Admin Setup or `.env` Required)
 
-All 4 central `agent_runtime` agents, Cloud Spanner GraphRAG, and the Agent Registry `v1` catalog are exposed behind **ONE Unified MCP Streamable HTTP endpoint (`/mcp`)** protected by Zero-Trust IAM/IAP (zero `allUsers`).
+Everyday developers do **not** run `deploy.sh`, do **not** need `.env`, and do **not** need Terraform, Spanner, or GCP admin permissions.
 
-### Step 1 — Retrieve Your Live Deployed Unified MCP URL
+### One-Time Platform Admin Prerequisite
+1. Add the developer's Google account or Google Group (e.g., `group:engineering@your-org.com`) to `IAP_ALLOWED_PRINCIPALS` in `.env` and run `./scripts/deploy.sh` (grants least-privilege `roles/run.invoker` only).
+2. Share these 3 non-secret values with your developers:
+   - **`PROJECT_ID`** (e.g., `ai-sdlc-516608`)
+   - **`REGION`** (e.g., `asia-southeast1`)
+   - **`LIVE_MCP_URL`** (e.g., `https://ai-sdlc-mcp-middleware-nonprod-ck6hhzxnia-as.a.run.app/mcp`)
+
+### Fresh Laptop Prerequisites
+Install on the developer's laptop (macOS / Linux / WSL2):
+- `git`
+- `python3` (`>= 3.11`)
+- Google Cloud SDK (`gcloud` CLI)
+
+---
+
+### Choose Your Developer Onboarding Path
+
+#### Path A — Global Workstation Setup (`--scope user`, Recommended for Fresh Laptops)
+Installs rules, 10 skills, non-destructive `AGENTS.md`, auto-registered fail-closed `PreToolUse` hooks, and the `/mcp` endpoint **once globally** so every repository opened on the laptop inherits them automatically:
+
 ```bash
-export PROJECT_ID="ai-sdlc-516608"        # Your deployed GCP project ID
-export REGION="asia-southeast1"          # Your configured GCP_REGION
-export MW_SERVICE="ai-sdlc-mcp-middleware-nonprod"
+# 1. Sign in with your corporate Google account
+gcloud auth login
 
-export LIVE_MW_URL="$(gcloud run services describe "${MW_SERVICE}" \
-  --project="${PROJECT_ID}" --region="${REGION}" --format='value(status.url)')"
-echo "Live Unified MCP URL: ${LIVE_MW_URL}/mcp"
+# 2. Clone the toolkit repo (no .env or deploy.sh required)
+git clone https://github.com/pantana-na/ai-sdlc.git
+cd ai-sdlc/ai-sdlc
+
+# 3. Wire all 4 IDEs globally using the LIVE_MCP_URL shared by your Platform Admin,
+#    and verify live auth + /health + all 8 MCP tools immediately:
+./scripts/wire-ide.sh \
+  --scope user \
+  --ide all \
+  --mcp-url "https://ai-sdlc-mcp-middleware-nonprod-ck6hhzxnia-as.a.run.app/mcp" \
+  --verify
 ```
+*(Or wire a single IDE by passing `--ide antigravity`, `--ide claude`, `--ide copilot`, or `--ide codex`.)*
 
-### Step 2 — Connect Zero-Trust Auth (Recommended Local IAP/OIDC Tunnel)
-Because Cloud Run enforces `--no-allow-unauthenticated` (Rule 10), developers authenticate seamlessly from their workstation using Google Cloud's native **authenticated Cloud Run proxy** (no static API keys, automatic OIDC token refresh):
+> **Using the Local Authenticated Cloud Run Proxy (`--use-proxy`):**
+> Because Cloud Run enforces `--no-allow-unauthenticated` (Zero Trust, zero `allUsers`), if your IDE does not inject Google OIDC headers natively, run Google Cloud's local authenticated tunnel in a terminal and wire with `--use-proxy`:
+> ```bash
+> # Terminal 1 — start local OIDC-authenticated tunnel (auto-refreshes tokens, zero static keys):
+> gcloud run services proxy ai-sdlc-mcp-middleware-nonprod \
+>   --project=ai-sdlc-516608 \
+>   --region=asia-southeast1 \
+>   --port=8080
+>
+> # Terminal 2 — point your IDEs to http://127.0.0.1:8080/mcp and verify:
+> ./scripts/wire-ide.sh --scope user --ide all --use-proxy --verify
+> ```
+
+#### Path B — Pre-Wired Team Repository (`--scope repo`, Zero Setup for Individual Devs)
+A Tech Lead runs `--scope repo` **once** against an application repository and commits the generated IDE files (`.antigravity/`, `.claude/`, `.mcp.json`, `.vscode/`, `.codex/`, `_agents/`, `.ai-sdlc/hooks/`, `AGENTS.md`):
 
 ```bash
-# Start local authenticated tunnel to the deployed Unified MCP Gateway:
-gcloud run services proxy "${MW_SERVICE}" \
-  --project="${PROJECT_ID}" \
-  --region="${REGION}" \
-  --port=8080
-# Tunnel is now live at: http://127.0.0.1:8080/mcp
+# Tech Lead runs once on the app repo (merges into existing AGENTS.md, MCP servers & hooks safely):
+./scripts/wire-ide.sh \
+  --scope repo \
+  --target-dir /path/to/your-app-repo \
+  --ide all \
+  --use-proxy
+git -C /path/to/your-app-repo add . && git -C /path/to/your-app-repo commit -m "chore: wire AI-SDLC IDE governance & Unified MCP"
 ```
-*(Alternatively, for IDEs/CI pipelines that inject `Authorization: Bearer $(gcloud auth print-identity-token --audiences="${LIVE_MW_URL}")` directly, pass `--mcp-url "${LIVE_MW_URL}/mcp"`.)*
-
-### Step 3 — Run 1-Command Atomic IDE Hydration & Lifecycle (`wire-ide.sh`)
-`scripts/wire-ide.sh` atomically installs the Lean Core Rules (`_agents/rules/`), 10 Consolidated Skills (`_agents/skills/`), non-destructive `AGENTS.md` managed block (`<!-- BEGIN AI-SDLC MANAGED -->`), Fail-Closed `PreToolUse` Hooks (`.ai-sdlc/hooks/policy_guard.py`) **auto-registered into each IDE's hook config**, and the Unified MCP endpoint **without overwriting existing user MCP servers, hooks, or instructions**:
-
+Every other developer on a fresh laptop then **only** runs:
 ```bash
-# Option A (Zero Per-Repo Toil): Install ONCE globally for your workstation (--scope user)
-# Auto-discovers your live Cloud Run URL from ide-wiring.json + gcloud AND verifies auth + /health + tools/list!
+gcloud auth login
+git clone <your-app-repo>
+gcloud run services proxy ai-sdlc-mcp-middleware-nonprod \
+  --project=ai-sdlc-516608 --region=asia-southeast1 --port=8080
+```
+Open the repo in **Antigravity, Claude Code, VS Code/Copilot, or OpenAI Codex** — rules, skills, `PreToolUse` hooks, and `/mcp` are active immediately.
+
+#### Path C — Platform Admin Auto-Discovery & Remote KMS-Verified Pull (`--from-hub`)
+If you ran `deploy.sh` locally (so `scripts/ide-wiring.json` exists), omit `--mcp-url` and pass `--env nonprod|prod` to auto-discover the live Cloud Run URL automatically:
+```bash
+# Auto-discover live Cloud Run URL from ide-wiring.json + gcloud:
 ./scripts/wire-ide.sh --scope user --ide all --env nonprod --verify
 
-# Option B (Team Repo Template): Wire a specific repository using local gcloud proxy + verify
-./scripts/wire-ide.sh --scope repo --target-dir /path/to/your-project-repo --ide all --use-proxy --verify
-
-# Option C (No Toolkit Clone Required): Pull & Cloud KMS P-256 verify skill ZIPs directly from the hub
+# Remote pull + fail-closed Cloud KMS ECDSA P-256 signature verification:
 ./scripts/wire-ide.sh --scope repo --target-dir /path/to/your-project-repo --env nonprod \
   --from-hub --kms-public-key /path/to/kms-p256-pub.pem --verify
-
-# Upgrade (re-hydrate + cleanly prune retired managed skills while keeping user skills)
-./scripts/wire-ide.sh --scope user --ide all --env nonprod --upgrade
-
-# Uninstall (reversibly removes ONLY toolkit-managed MCP keys, hooks, skills & AGENTS.md block)
-./scripts/wire-ide.sh --scope user --uninstall
 ```
 
-| IDE | Repo MCP & Hook Configs (`--scope repo`) | Global Workstation Configs (`--scope user`) |
+---
+
+### What `wire-ide.sh` Configures (Non-Destructive & Reversible)
+
+| IDE | Repo Configs (`--scope repo`) | Global Laptop Configs (`--scope user`) |
 | :--- | :--- | :--- |
 | **Google Antigravity** | `.antigravity/mcp_config.json` + `.antigravity/hooks.json` | `~/.gemini/antigravity/mcp_config.json` + `hooks.json` |
 | **Claude Code** | `.mcp.json` + `.claude/settings.json` (`hooks.PreToolUse`) | `~/.claude.json` + `~/.claude/settings.json` |
 | **VS Code / GitHub Copilot** | `.vscode/mcp.json` + `.vscode/ai-sdlc-hooks.json` | `~/.config/Code/User/mcp.json` + `ai-sdlc-hooks.json` |
 | **OpenAI Codex** | `.codex/mcp_config.json` + `.codex/hooks.json` | `~/.codex/mcp_config.json` + `hooks.json` |
 
-### Step 4 — Verify Live Connectivity From Your Workstation
+- **Non-Destructive Merge:** Preserves all existing user MCP servers, existing user hooks, and existing `AGENTS.md` content (uses a delimited `<!-- BEGIN AI-SDLC MANAGED -->` block).
+- **Upgrade (Prunes Retired Skills Safely):**
+  ```bash
+  git pull && ./scripts/wire-ide.sh --scope user --ide all --mcp-url "https://<LIVE_MW_URL>/mcp" --upgrade --verify
+  ```
+- **Uninstall (Reverses Only Toolkit-Managed Entries):**
+  ```bash
+  ./scripts/wire-ide.sh --scope user --uninstall
+  # Or for a wired repo:
+  ./scripts/wire-ide.sh --scope repo --target-dir /path/to/your-app-repo --uninstall
+  ```
+
+### Manual Connectivity Verification (Optional `curl` Check)
 ```bash
+export LIVE_MW_URL="https://ai-sdlc-mcp-middleware-nonprod-ck6hhzxnia-as.a.run.app"
+
 # 1. Verify /health directly via Cloud Run Zero-Trust IAM (user account token):
 TOKEN="$(gcloud auth print-identity-token)"
 curl -fsS -H "Authorization: Bearer ${TOKEN}" "${LIVE_MW_URL}/health"
