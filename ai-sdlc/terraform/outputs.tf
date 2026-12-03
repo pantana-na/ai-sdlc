@@ -10,6 +10,16 @@ output "hitl_policy_gate_url" {
   value       = length(google_cloud_run_v2_service.hitl_policy_gate) > 0 ? google_cloud_run_v2_service.hitl_policy_gate[0].uri : ""
 }
 
+output "mcp_toolbox_urls" {
+  description = "Internal HTTPS URLs of the 3 isolated per-persona Cloud Run MCP Toolbox services."
+  value       = { for k, v in google_cloud_run_v2_service.mcp_toolbox_persona : k => v.uri }
+}
+
+output "skills_gcs_bucket" {
+  description = "Regional GCS bucket storing Cloud KMS P-256 signed skill ZIPs & catalog.json."
+  value       = length(google_storage_bucket.skills_registry) > 0 ? google_storage_bucket.skills_registry[0].name : ""
+}
+
 output "spanner_instance_name" {
   value = length(google_spanner_instance.sdlc_graph) > 0 ? google_spanner_instance.sdlc_graph[0].name : ""
 }

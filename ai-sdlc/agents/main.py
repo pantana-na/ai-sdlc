@@ -1,31 +1,51 @@
-"""FastAPI BYOC Agent Runtime HTTP Adapter (`GET /`, `GET /is_busy`, `POST /api/reasoning_engine`)."""
+"""
+FastAPI BYOC Agent Runtime HTTP Adapter (`agents/main.py`).
+
+Exposes Vertex AI Agent Engine (`agent_runtime`) container contract:
+  - `GET /` & `GET /health` & `GET /healthz`: Readiness/liveness probes
+  - `GET /is_busy`: Agent Engine autoscaling probe
+  - `POST /api/reasoning_engine` & `POST /query`: Executes real Google ADK 2.0 `LlmAgent` turns
+    with Gemini 4 + live Spanner tools + 4-point live Model Armor / Cloud DLP callbacks.
+"""
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from agents.callbacks.saif_guardrails import (
-    after_model_callback,
-    before_agent_or_model_callback,
-)
+from agents.adk_runtime import run_adk_turn
+from agents.callbacks.saif_guardrails import before_agent_or_model_callback
 from agents.orchestrator import build_agent_roster
 
-app = FastAPI(title="AI-SDLC ADK 2.0 Agent Runtime", version="1.0.0")
+app = FastAPI(title="AI-SDLC ADK 2.0 Agent Runtime", version="2.0.0")
 
 
 class QueryRequest(BaseModel):
-    session_id: str
+    session_id: str = "default-session"
     prompt: str
     target_agent: str = "orchestrator"
 
 
+class VertexQueryEnvelope(BaseModel):
+    input: QueryRequest
+
+
 @app.get("/")
+@app.get("/health")
+@app.get("/healthz")
 def root_health() -> dict[str, Any]:
-    return {"status": "ok", "runtime": "agent_runtime", "adk": "2.0"}
+    return {
+        "status": "ok",
+        "runtime": "agent_runtime",
+        "adk": "2.0",
+        "google_adk_installed": importlib.util.find_spec("google.adk") is not None,
+        "model_armor_configured": bool(os.getenv("MODEL_ARMOR_TEMPLATE_ID")),
+        "spanner_configured": bool(os.getenv("SPANNER_INSTANCE")),
+    }
 
 
 @app.get("/is_busy")
@@ -33,28 +53,51 @@ def is_busy() -> dict[str, bool]:
     return {"busy": False}
 
 
-@app.post("/api/reasoning_engine")
-def query_agent(req: QueryRequest) -> dict[str, Any]:
+async def _execute_query(req: QueryRequest) -> dict[str, Any]:
     in_verdict = before_agent_or_model_callback(req.prompt)
     if in_verdict.blocked:
         raise HTTPException(
             status_code=403,
-            detail={"status": "BLOCKED_BY_MODEL_ARMOR", "reason": in_verdict.reason},
+            detail={
+                "status": "BLOCKED_BY_MODEL_ARMOR",
+                "guardrail_source": in_verdict.guardrail_source,
+                "reason": in_verdict.reason,
+            },
         )
+
     roster = build_agent_roster(
         model_location=os.getenv("MODEL_LOCATION", "global"),
         ai_region=os.getenv("AI_REGION", "asia-southeast1"),
+        enable_codemender=os.getenv("ENABLE_AGENT_CODEMENDER", "false").lower() == "true",
     )
     if req.target_agent not in roster:
         raise HTTPException(status_code=404, detail=f"Unknown agent '{req.target_agent}'")
-    spec = roster[req.target_agent]
-    out = after_model_callback(
-        f"Routed session {req.session_id} to {spec.agent_id} ({spec.model.model_id})"
+
+    if importlib.util.find_spec("google.adk") is None:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+                "reason": "google-adk runtime package is not installed in this environment",
+            },
+        )
+
+    result = await run_adk_turn(
+        session_id=req.session_id,
+        prompt=req.prompt,
+        target_agent=req.target_agent,
     )
-    return {
-        "session_id": req.session_id,
-        "agent_id": spec.agent_id,
-        "model_id": spec.model.model_id,
-        "requires_external_hitl": spec.requires_external_hitl,
-        "response": out.sanitized_text,
-    }
+    if result.get("status") == "BLOCKED_BY_MODEL_ARMOR":
+        raise HTTPException(status_code=403, detail=result)
+    result["requires_external_hitl"] = roster[req.target_agent].requires_external_hitl
+    return result
+
+
+@app.post("/api/reasoning_engine")
+async def query_agent(req: QueryRequest) -> dict[str, Any]:
+    return await _execute_query(req)
+
+
+@app.post("/query")
+async def query_vertex_envelope(envelope: VertexQueryEnvelope) -> dict[str, Any]:
+    return await _execute_query(envelope.input)

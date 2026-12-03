@@ -138,10 +138,12 @@ If you ran `deploy.sh` locally (so `scripts/ide-wiring.json` exists), omit `--mc
 
 | IDE | Repo Configs (`--scope repo`) | Global Laptop Configs (`--scope user`) |
 | :--- | :--- | :--- |
-| **Google Antigravity** | `.antigravity/mcp_config.json` + `.antigravity/hooks.json` | `~/.gemini/antigravity/mcp_config.json` + `hooks.json` |
+| **Google Antigravity** | `_agents/plugins/ai-sdlc/{plugin.json,mcp_config.json}` + `_agents/hooks.json` | `~/.gemini/config/mcp_config.json` + `~/.gemini/config/hooks.json` |
 | **Claude Code** | `.mcp.json` + `.claude/settings.json` (`hooks.PreToolUse`) | `~/.claude.json` + `~/.claude/settings.json` |
 | **VS Code / GitHub Copilot** | `.vscode/mcp.json` + `.vscode/ai-sdlc-hooks.json` | `~/.config/Code/User/mcp.json` + `ai-sdlc-hooks.json` |
 | **OpenAI Codex** | `.codex/mcp_config.json` + `.codex/hooks.json` | `~/.codex/mcp_config.json` + `hooks.json` |
+
+- **Zero-Proxy Automatic OIDC (`mcp_oidc_bridge.py`):** When wiring an HTTPS Cloud Run `/mcp` URL (`--transport auto`, the default), `wire-ide.sh` registers a zero-dependency Stdio-to-HTTP OIDC bridge (`mcp_oidc_bridge.py`) that auto-refreshes `gcloud auth print-identity-token` on every call—no manual `gcloud run services proxy` terminal required! (Pass `--use-proxy` if you prefer `http://127.0.0.1:8080/mcp`.)
 
 - **Non-Destructive Merge:** Preserves all existing user MCP servers, existing user hooks, and existing `AGENTS.md` content (uses a delimited `<!-- BEGIN AI-SDLC MANAGED -->` block).
 - **Upgrade (Prunes Retired Skills Safely):**

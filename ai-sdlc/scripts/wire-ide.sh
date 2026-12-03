@@ -36,6 +36,7 @@ while [[ $# -gt 0 ]]; do
     --env) ENV_NAME="$2"; shift 2 ;;
     --mcp-url) MCP_URL="$2"; shift 2 ;;
     --proxy-port) EXTRA_ARGS+=("--proxy-port" "$2"); shift 2 ;;
+    --transport) EXTRA_ARGS+=("--transport" "$2"); shift 2 ;;
     --kms-public-key) EXTRA_ARGS+=("--kms-public-key" "$2"); shift 2 ;;
     --use-proxy|--from-hub|--verify|--upgrade|--uninstall) EXTRA_ARGS+=("$1"); shift ;;
     -h|--help)

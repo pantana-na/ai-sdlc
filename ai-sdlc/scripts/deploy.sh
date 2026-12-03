@@ -145,6 +145,53 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
       --display-name="AI-SDLC Infrastructure Manager Runner"
   fi
 
+  # Bootstrap Agent Runtime SA idempotently so Vertex AI / Model Armor roles exist before deploy
+  AGENT_SA="ai-sdlc-agent-${ENV_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+  if ! gcloud iam service-accounts describe "${AGENT_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud iam service-accounts create "ai-sdlc-agent-${ENV_NAME}" \
+      --project="${PROJECT_ID}" \
+      --display-name="AI-SDLC ADK 2.0 Agent Runtime (${ENV_NAME})"
+  fi
+  for ag_role in \
+    roles/aiplatform.user \
+    roles/modelarmor.user \
+    roles/dlp.user \
+    roles/logging.logWriter \
+    roles/cloudtrace.agent; do
+    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+      --member="serviceAccount:${AGENT_SA}" \
+      --role="${ag_role}" \
+      --condition=None >/dev/null
+  done
+
+  # Bootstrap Secret Manager secrets with initial version 1 BEFORE Cloud Run mounts them
+  HITL_SECRET="ai-sdlc-hitl-signing-key-${ENV_NAME}"
+  if ! gcloud secrets describe "${HITL_SECRET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud secrets create "${HITL_SECRET}" \
+      --project="${PROJECT_ID}" \
+      --replication-policy="user-managed" \
+      --locations="${GCP_REGION}"
+  fi
+  if ! gcloud secrets versions describe 1 --secret="${HITL_SECRET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    "${PYTHON_BIN}" -c "import secrets; print(secrets.token_hex(32), end='')" \
+      | gcloud secrets versions add "${HITL_SECRET}" --project="${PROJECT_ID}" --data-file=- >/dev/null
+  fi
+
+  for persona in impact-analyst sdd-curator security-auditor; do
+    P_SECRET="ai-sdlc-tools-${persona}-${ENV_NAME}"
+    if ! gcloud secrets describe "${P_SECRET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+      gcloud secrets create "${P_SECRET}" \
+        --project="${PROJECT_ID}" \
+        --replication-policy="user-managed" \
+        --locations="${GCP_REGION}"
+    fi
+    if ! gcloud secrets versions describe 1 --secret="${P_SECRET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+      gcloud secrets versions add "${P_SECRET}" \
+        --project="${PROJECT_ID}" \
+        --data-file="${OUT_ROOT}/services/mcp_toolbox/personas/tools.${persona}.yaml" >/dev/null
+    fi
+  done
+
   for role in \
     roles/config.agent \
     roles/artifactregistry.admin \
@@ -193,8 +240,9 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
     roles/spanner.databaseAdmin \
     roles/spanner.databaseUser \
     roles/secretmanager.secretVersionAdder \
-    roles/run.viewer \
-    roles/run.invoker \
+    roles/cloudkms.signerVerifier \
+    roles/aiplatform.admin \
+    roles/run.admin \
     roles/storage.objectAdmin \
     roles/logging.logWriter; do
     gcloud projects add-iam-policy-binding "${PROJECT_ID}" \

@@ -4,13 +4,21 @@ Atomic 4-IDE Workstation & Repository Hydrator (`distribution/hub_sync.py`).
 
 Supports full enterprise IDE wiring lifecycle across Antigravity, Claude Code,
 VS Code/Copilot, and OpenAI Codex:
-  1. Auto-registers Fail-Closed `PreToolUse` hooks non-destructively into IDE hook configs
-  2. Supports `--scope repo` (Git-committed team config) & `--scope user` (global workstation)
-  3. Auto-discovers live Cloud Run `--mcp-url` from `scripts/ide-wiring.json` + `gcloud`
+  1. Auto-registers Fail-Closed `PreToolUse` hooks using each IDE's NATIVE schema & discovery path:
+     - Antigravity repo: `_agents/hooks.json` + plugin `_agents/plugins/ai-sdlc/hooks.json`
+     - Antigravity user: `~/.gemini/config/hooks.json` (named hook object + nested `hooks`)
+     - Claude Code: `.claude/settings.json` / `~/.claude/settings.json`
+     - VS Code/Copilot & Codex: `.vscode/ai-sdlc-hooks.json`, `.codex/hooks.json`
+  2. Wires Antigravity MCP via native paths (`~/.gemini/config/mcp_config.json` for `--scope user`,
+     or native Antigravity plugin `_agents/plugins/ai-sdlc/{plugin.json,mcp_config.json}` for `--scope repo`)
+     and pairs HTTPS Cloud Run endpoints with `mcp_oidc_bridge.py` (Stdio-to-HTTP OIDC auto-refresh)
+     so developers need ZERO manual proxy terminals and never hit HTTP 403!
+  3. Supports `--scope repo` (Git-committed team config) & `--scope user` (global workstation)
+  4. Auto-discovers live Cloud Run `--mcp-url` from `scripts/ide-wiring.json` + `gcloud`
      and supports `--verify` (live auth + `/health` + MCP `tools/list` check)
-  4. Non-destructively hydrates `AGENTS.md` via delimited `<!-- BEGIN AI-SDLC MANAGED -->` blocks
-  5. Supports `--from-hub` remote skill ZIP download with fail-closed Cloud KMS P-256 verification
-  6. Supports `--upgrade` (prunes retired managed skills) and `--uninstall` (reverses only
+  5. Non-destructively hydrates `AGENTS.md` via delimited `<!-- BEGIN AI-SDLC MANAGED -->` blocks
+  6. Supports `--from-hub` remote skill ZIP download with fail-closed Cloud KMS P-256 verification
+  7. Supports `--upgrade` (prunes retired managed skills) and `--uninstall` (reverses only
      toolkit-managed entries/files while leaving user MCP servers, hooks & docs intact)
 """
 
@@ -36,38 +44,41 @@ from distribution.kms_signer import verify_zip_signature
 
 SUPPORTED_IDES = ("antigravity", "claude", "copilot", "codex")
 MANAGED_TAG = "ai-sdlc-hub-sync"
+ANTIGRAVITY_HOOK_KEY = "ai-sdlc-policy-guard"
+ANTIGRAVITY_PLUGIN_REL = "_agents/plugins/ai-sdlc"
 AGENTS_BEGIN_MARKER = "<!-- BEGIN AI-SDLC MANAGED -->"
 AGENTS_END_MARKER = "<!-- END AI-SDLC MANAGED -->"
 
+# Official IDE discovery paths for repo scope
 REPO_MCP_CONFIG_PATHS: dict[str, str] = {
-    "antigravity": ".antigravity/mcp_config.json",
+    "antigravity": f"{ANTIGRAVITY_PLUGIN_REL}/mcp_config.json",
     "claude": ".mcp.json",
     "copilot": ".vscode/mcp.json",
     "codex": ".codex/mcp_config.json",
 }
 
 REPO_HOOK_CONFIG_PATHS: dict[str, str] = {
-    "antigravity": ".antigravity/hooks.json",
+    "antigravity": "_agents/hooks.json",
     "claude": ".claude/settings.json",
     "copilot": ".vscode/ai-sdlc-hooks.json",
     "codex": ".codex/hooks.json",
 }
 
+# Official IDE discovery paths for global workstation (`--scope user`)
 USER_MCP_CONFIG_PATHS: dict[str, str] = {
-    "antigravity": ".gemini/antigravity/mcp_config.json",
+    "antigravity": ".gemini/config/mcp_config.json",
     "claude": ".claude.json",
     "copilot": ".config/Code/User/mcp.json",
     "codex": ".codex/mcp_config.json",
 }
 
 USER_HOOK_CONFIG_PATHS: dict[str, str] = {
-    "antigravity": ".gemini/antigravity/hooks.json",
+    "antigravity": ".gemini/config/hooks.json",
     "claude": ".claude/settings.json",
     "copilot": ".config/Code/User/ai-sdlc-hooks.json",
     "codex": ".codex/hooks.json",
 }
 
-# Backwards-compatible alias for existing callers/tests
 IDE_MCP_CONFIG_PATHS = REPO_MCP_CONFIG_PATHS
 
 
@@ -103,23 +114,54 @@ def _read_json_or_empty(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _is_local_proxy_url(url: str) -> bool:
+    lower = url.lower()
+    return lower.startswith("http://127.0.0.1") or lower.startswith("http://localhost")
+
+
+def _build_mcp_server_entry(
+    mcp_url: str,
+    bridge_script_arg: str | None = None,
+    transport: str = "auto",
+) -> dict[str, Any]:
+    """Build MCP server entry: Stdio OIDC bridge for HTTPS Cloud Run, or HTTP for local proxy."""
+    use_bridge = (
+        transport == "bridge"
+        or (transport == "auto" and not _is_local_proxy_url(mcp_url) and bridge_script_arg is not None)
+    )
+    if use_bridge and bridge_script_arg:
+        return {
+            "command": "python3",
+            "args": [bridge_script_arg, "--mcp-url", mcp_url],
+            "env": {"AI_SDLC_MCP_URL": mcp_url},
+            "managedBy": MANAGED_TAG,
+        }
+    return {
+        "type": "http",
+        "url": mcp_url,
+        "protocolVersion": "2025-03-26",
+        "headers": {"Authorization": "Bearer local-proxy-session-token"} if _is_local_proxy_url(mcp_url) else {},
+        "managedBy": MANAGED_TAG,
+    }
+
+
 def merge_mcp_config_nondestructive(
     config_path: Path,
     server_name: str,
     mcp_url: str,
     ide: str,
+    bridge_script_arg: str | None = None,
+    transport: str = "auto",
 ) -> dict[str, Any]:
     """Non-destructively inject the Unified MCP endpoint while preserving user servers."""
     existing = _read_json_or_empty(config_path)
     root_key = "servers" if ide == "copilot" else "mcpServers"
     servers = dict(existing.get(root_key) or {})
-    servers[server_name] = {
-        "type": "http",
-        "url": mcp_url,
-        "protocolVersion": "2025-03-26",
-        "auth": "iap-oidc",
-        "managedBy": MANAGED_TAG,
-    }
+    servers[server_name] = _build_mcp_server_entry(
+        mcp_url=mcp_url,
+        bridge_script_arg=bridge_script_arg,
+        transport=transport,
+    )
     existing[root_key] = servers
     atomic_write_json(config_path, existing)
     return existing
@@ -146,12 +188,32 @@ def merge_hook_config_nondestructive(
     hook_script_command: str,
     ide: str,
 ) -> dict[str, Any]:
-    """Non-destructively register the fail-closed PreToolUse hook into IDE hook settings."""
+    """Non-destructively register the fail-closed PreToolUse hook using each IDE's native schema."""
     existing = _read_json_or_empty(config_path)
+
+    # Antigravity official schema (hooks.md): top-level named hook object with nested `hooks` array
+    if ide == "antigravity":
+        existing[ANTIGRAVITY_HOOK_KEY] = {
+            "enabled": True,
+            "PreToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": hook_script_command,
+                            "timeout": 15,
+                        }
+                    ],
+                }
+            ],
+        }
+        atomic_write_json(config_path, existing)
+        return existing
+
+    # Claude Code / VS Code / Codex schema
     hooks = dict(existing.get("hooks") or {})
     pre_tool_list = list(hooks.get("PreToolUse") or [])
-
-    # Drop any prior toolkit-managed entry while preserving all user-authored entries
     preserved = [
         item
         for item in pre_tool_list
@@ -186,11 +248,19 @@ def merge_hook_config_nondestructive(
     return existing
 
 
-def remove_managed_hook_entry(config_path: Path) -> bool:
+def remove_managed_hook_entry(config_path: Path, ide: str = "") -> bool:
     """Remove only toolkit-managed PreToolUse entries while keeping user hooks intact."""
     if not config_path.exists():
         return False
     existing = _read_json_or_empty(config_path)
+
+    if ide == "antigravity" or ANTIGRAVITY_HOOK_KEY in existing:
+        if ANTIGRAVITY_HOOK_KEY not in existing:
+            return False
+        del existing[ANTIGRAVITY_HOOK_KEY]
+        atomic_write_json(config_path, existing)
+        return True
+
     hooks = dict(existing.get("hooks") or {})
     pre_tool_list = list(hooks.get("PreToolUse") or [])
     preserved = [
@@ -310,15 +380,10 @@ def _base_url_from_mcp(mcp_url: str) -> str:
     return mcp_url[:-4] if mcp_url.rstrip("/").endswith("/mcp") else mcp_url.rstrip("/")
 
 
-def _is_local_proxy_url(url: str) -> bool:
-    lower = url.lower()
-    return lower.startswith("http://127.0.0.1") or lower.startswith("http://localhost")
-
-
 def _default_hub_http_get(url: str, headers: dict[str, str]) -> tuple[bytes, dict[str, str]]:
     if not url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
         raise ValueError(f"Refusing non-HTTPS remote hub URL: {url}")
-    req = urllib.request.Request(url, headers=headers, method="GET")  # noqa: S310 - scheme validated above
+    req = urllib.request.Request(url, headers=headers, method="GET")  # noqa: S310
     with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
         resp_headers = {k.lower(): v for k, v in resp.headers.items()}
         return resp.read(), resp_headers
@@ -336,7 +401,7 @@ def pull_verified_skills_from_hub(
     if require_kms_signature and not public_key_pem:
         raise ValueError(
             "KMS public key PEM is required for --from-hub when require_kms_signature=True "
-            "(pass --kms-public-key /path/to/pub.pem or disable verification only in local tests)."
+            "(pass --kms-public-key /path/to/pub.pem)."
         )
 
     getter = http_get or _default_hub_http_get
@@ -348,7 +413,7 @@ def pull_verified_skills_from_hub(
         else:
             token = _fetch_gcloud_identity_token()
             headers["X-Serverless-Authorization"] = f"Bearer {token}"
-            headers["Authorization"] = "Bearer ide-hub-sync-verified-session"
+            headers["Authorization"] = f"Bearer {token}"
 
     catalog_bytes, _ = getter(f"{base_url}/v1/catalog", headers)
     catalog = json.loads(catalog_bytes.decode("utf-8"))
@@ -470,7 +535,7 @@ def verify_live_connectivity(
         token = _fetch_gcloud_identity_token()
         health_headers["Authorization"] = f"Bearer {token}"
         mcp_headers["X-Serverless-Authorization"] = f"Bearer {token}"
-        mcp_headers["Authorization"] = "Bearer ide-verify-session-token"
+        mcp_headers["Authorization"] = f"Bearer {token}"
         auth_mode = "gcloud-oidc"
 
     h_status, h_body = requester("GET", f"{base_url}/health", health_headers, None)
@@ -507,7 +572,7 @@ def _resolve_scope_paths(
     """Return (install_root, config_base, mcp_paths_map, hook_paths_map) for repo|user scope."""
     if scope == "user":
         home = (home_dir or Path.home()).resolve()
-        install_root = home / ".gemini" / "ai-sdlc"
+        install_root = home / ".gemini" / "config"
         return install_root, home, USER_MCP_CONFIG_PATHS, USER_HOOK_CONFIG_PATHS
     if scope == "repo":
         if target_dir is None:
@@ -530,8 +595,9 @@ def hydrate_workspace(
     kms_public_key_pem: bytes | None = None,
     require_kms_signature: bool = True,
     hub_http_get: Callable[[str, dict[str, str]], tuple[bytes, dict[str, str]]] | None = None,
+    transport: str = "auto",
 ) -> dict[str, Any]:
-    """Hydrate rules, skills, hooks, AGENTS.md, and IDE MCP/Hook configs atomically."""
+    """Hydrate rules, skills, hooks, AGENTS.md, Antigravity plugin & IDE MCP/Hook configs."""
     selected = list(SUPPORTED_IDES) if "all" in ides else [i.lower() for i in ides]
     unknown = [i for i in selected if i not in SUPPORTED_IDES]
     if unknown:
@@ -547,7 +613,8 @@ def hydrate_workspace(
     prior_managed_skills = set(prior_manifest.get("managed_skills") or [])
 
     managed_files: list[str] = []
-    dst_agents = install_root / "_agents"
+    # In user scope, Antigravity auto-discovers ~/.gemini/config/rules & ~/.gemini/config/skills!
+    dst_agents = install_root if scope == "user" else install_root / "_agents"
     dst_skills = dst_agents / "skills"
 
     # 1. Hydrate Lean Core Rules & Skills (local toolkit OR remote KMS-verified --from-hub)
@@ -580,21 +647,17 @@ def hydrate_workspace(
             if retired_dir.exists() and retired_dir.is_dir():
                 shutil.rmtree(retired_dir)
                 pruned_skills.append(skill_name)
-    managed_files.append("_agents/")
+    managed_files.append("skills/" if scope == "user" else "_agents/")
 
-    # 2. Hydrate Fail-Closed PreToolUse Hooks
+    # 2. Hydrate Fail-Closed PreToolUse Hooks & Zero-Dep Stdio OIDC Bridge
     src_hooks = toolkit_root / "distribution" / "hooks"
     dst_hooks = install_root / ("hooks" if scope == "user" else ".ai-sdlc/hooks")
     shutil.copytree(src_hooks, dst_hooks, dirs_exist_ok=True)
-    hook_script_path = dst_hooks / "policy_guard.py"
-    hook_command = (
-        f"python3 {hook_script_path}"
-        if scope == "user"
-        else "python3 .ai-sdlc/hooks/policy_guard.py"
-    )
+    hook_script_abs = dst_hooks / "policy_guard.py"
+    bridge_script_abs = dst_hooks / "mcp_oidc_bridge.py"
     managed_files.append(str(dst_hooks.relative_to(install_root)).rstrip("/") + "/")
 
-    # 3. Hydrate AGENTS.md Non-Destructively (Repo scope or User install root)
+    # 3. Hydrate AGENTS.md Non-Destructively
     agents_md_mode = hydrate_agents_md(toolkit_root=toolkit_root, target_dir=install_root)
     if agents_md_mode != "skipped":
         managed_files.append("AGENTS.md")
@@ -605,23 +668,58 @@ def hydrate_workspace(
     for ide in selected:
         rel_mcp = mcp_paths_map[ide]
         mcp_cfg_path = config_base / rel_mcp
-        merge_mcp_config_nondestructive(mcp_cfg_path, server_name=server_name, mcp_url=mcp_url, ide=ide)
+
+        # For repo-local Antigravity plugin, ensure plugin.json exists alongside mcp_config.json
+        if ide == "antigravity" and scope == "repo":
+            plugin_dir = config_base / ANTIGRAVITY_PLUGIN_REL
+            atomic_write_json(
+                plugin_dir / "plugin.json",
+                {"name": "ai-sdlc", "managedBy": MANAGED_TAG},
+            )
+            managed_files.append(f"{ANTIGRAVITY_PLUGIN_REL}/plugin.json")
+
+        # Resolve bridge script path cleanly (absolute in user scope or repo-relative from config cwd)
+        if scope == "user":
+            bridge_arg = str(bridge_script_abs)
+        elif ide == "antigravity":
+            # Plugin mcp_config.json lives at _agents/plugins/ai-sdlc/
+            bridge_arg = str(bridge_script_abs)
+        else:
+            bridge_arg = ".ai-sdlc/hooks/mcp_oidc_bridge.py"
+
+        merge_mcp_config_nondestructive(
+            mcp_cfg_path,
+            server_name=server_name,
+            mcp_url=mcp_url,
+            ide=ide,
+            bridge_script_arg=bridge_arg,
+            transport=transport,
+        )
         wired_configs[ide] = rel_mcp
         managed_files.append(rel_mcp)
 
         rel_hook = hook_paths_map[ide]
         hook_cfg_path = config_base / rel_hook
-        merge_hook_config_nondestructive(hook_cfg_path, hook_script_command=hook_command, ide=ide)
+        # Antigravity runs hook commands with CWD = directory containing hooks.json!
+        if scope == "user":
+            ide_hook_cmd = f"python3 {hook_script_abs}"
+        elif ide == "antigravity":
+            ide_hook_cmd = "python3 ../.ai-sdlc/hooks/policy_guard.py"
+        else:
+            ide_hook_cmd = "python3 .ai-sdlc/hooks/policy_guard.py"
+
+        merge_hook_config_nondestructive(hook_cfg_path, hook_script_command=ide_hook_cmd, ide=ide)
         wired_hooks[ide] = rel_hook
         managed_files.append(rel_hook)
 
     manifest = {
-        "schema_version": "2.0",
+        "schema_version": "2.1",
         "scope": scope,
         "install_root": str(install_root),
         "config_base": str(config_base),
         "managed_server_name": server_name,
         "mcp_url": mcp_url,
+        "transport": transport,
         "skill_source": "hub-kms-verified" if from_hub else "local-toolkit",
         "agents_md_mode": agents_md_mode,
         "managed_skills": current_managed_skills,
@@ -653,31 +751,32 @@ def uninstall_workspace(
     removed_hooks: list[str] = []
     removed_skills: list[str] = []
 
-    # 1. Remove only toolkit-managed MCP server keys
     for ide, rel_cfg in (manifest.get("wired_ides") or {}).items():
         if remove_managed_mcp_entry(config_base / rel_cfg, server_name=server_name, ide=ide):
             removed_mcp.append(ide)
 
-    # 2. Remove only toolkit-managed PreToolUse hook entries
     for ide, rel_hook in (manifest.get("wired_hooks") or {}).items():
-        if remove_managed_hook_entry(config_base / rel_hook):
+        if remove_managed_hook_entry(config_base / rel_hook, ide=ide):
             removed_hooks.append(ide)
 
-    # 3. Remove managed AGENTS.md block without deleting user instructions
+    if scope == "repo":
+        plugin_manifest = config_base / ANTIGRAVITY_PLUGIN_REL / "plugin.json"
+        if plugin_manifest.exists():
+            plugin_manifest.unlink()
+
     agents_removed = remove_managed_agents_md(
         target_dir=install_root,
         agents_md_mode=str(manifest.get("agents_md_mode") or "merged"),
     )
 
-    # 4. Remove managed skills, rules & hooks scripts (preserve user-authored skills)
-    skills_dir = install_root / "_agents" / "skills"
+    skills_dir = (install_root if scope == "user" else install_root / "_agents") / "skills"
     for skill_name in manifest.get("managed_skills") or []:
         sdir = skills_dir / skill_name
         if sdir.exists() and sdir.is_dir():
             shutil.rmtree(sdir)
             removed_skills.append(skill_name)
 
-    rules_file = install_root / "_agents" / "rules" / "core_sdlc_and_safety_constitution.md"
+    rules_file = (install_root if scope == "user" else install_root / "_agents") / "rules" / "core_sdlc_and_safety_constitution.md"
     if rules_file.exists():
         rules_file.unlink()
 
@@ -706,6 +805,7 @@ def main() -> int:
     parser.add_argument("--ide", default="all", help="antigravity | claude | copilot | codex | all (comma-separated)")
     parser.add_argument("--env", default="nonprod", choices=["nonprod", "prod"], help="Env for auto-discovering --mcp-url")
     parser.add_argument("--mcp-url", default="", help="Explicit Unified MCP Gateway URL (auto-discovered if omitted)")
+    parser.add_argument("--transport", default="auto", choices=["auto", "bridge", "http"], help="MCP transport: auto (bridge for HTTPS, http for proxy) | bridge | http")
     parser.add_argument("--use-proxy", action="store_true", help="Wire to local gcloud run services proxy URL")
     parser.add_argument("--proxy-port", type=int, default=8080, help="Local proxy port when --use-proxy is set")
     parser.add_argument("--from-hub", action="store_true", help="Download & KMS-verify skill ZIPs from live /mcp hub")
@@ -749,12 +849,13 @@ def main() -> int:
         upgrade=args.upgrade,
         from_hub=args.from_hub,
         kms_public_key_pem=pub_pem,
+        transport=args.transport,
     )
     print(
         f"[OK] Hydrated {len(manifest['wired_ides'])} IDE(s) (scope={manifest['scope']}, "
         f"root={manifest['install_root']}): {list(manifest['wired_ides'].keys())}"
     )
-    print(f"  -> Unified MCP URL: {manifest['mcp_url']}")
+    print(f"  -> Unified MCP URL: {manifest['mcp_url']} (transport={manifest['transport']})")
     print(f"  -> PreToolUse Hooks Registered: {list(manifest['wired_hooks'].values())}")
     print(f"  -> AGENTS.md: {manifest['agents_md_mode']} | Skills: {len(manifest['managed_skills'])} (pruned={len(manifest['pruned_skills'])})")
 

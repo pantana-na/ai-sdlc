@@ -88,17 +88,21 @@ steps:
         TAG="${_ENVIRONMENT}-${_BUILD_TAG}"
         docker build -f services/marketplace_middleware/Dockerfile -t "$${REPO}/middleware:$${TAG}" .
         docker build -f services/hitl_policy_gate/Dockerfile -t "$${REPO}/hitl-gate:$${TAG}" .
+        docker build -f Dockerfile -t "$${REPO}/agent-runtime:$${TAG}" .
         docker build -f sandboxes/coding-sandbox/Dockerfile -t "$${REPO}/coding-sandbox:$${TAG}" .
         docker build -f sandboxes/security-sandbox/Dockerfile -t "$${REPO}/security-sandbox:$${TAG}" .
         docker push "$${REPO}/middleware:$${TAG}"
         docker push "$${REPO}/hitl-gate:$${TAG}"
+        docker push "$${REPO}/agent-runtime:$${TAG}"
         docker push "$${REPO}/coding-sandbox:$${TAG}"
         docker push "$${REPO}/security-sandbox:$${TAG}"
         MW_DIGEST="$$(docker inspect --format='{{index .RepoDigests 0}}' "$${REPO}/middleware:$${TAG}")"
         HITL_DIGEST="$$(docker inspect --format='{{index .RepoDigests 0}}' "$${REPO}/hitl-gate:$${TAG}")"
+        AGENT_DIGEST="$$(docker inspect --format='{{index .RepoDigests 0}}' "$${REPO}/agent-runtime:$${TAG}")"
         echo "$${MW_DIGEST}" > /workspace/.mw_digest
         echo "$${HITL_DIGEST}" > /workspace/.hitl_digest
-        echo "[OK] Pushed immutable digests: middleware=$${MW_DIGEST}, hitl=$${HITL_DIGEST}"
+        echo "$${AGENT_DIGEST}" > /workspace/.agent_digest
+        echo "[OK] Pushed 5 immutable digests: middleware=$${MW_DIGEST}, hitl=$${HITL_DIGEST}, agent=$${AGENT_DIGEST}"
 
   - id: "4a-inject-digests-into-tfvars"
     name: "python:3.12-slim-bookworm"
@@ -168,13 +172,13 @@ steps:
             --data-file="services/mcp_toolbox/personas/tools.$${persona}.yaml"
         done
 
-  - id: "5b-spanner-governing-knowledge-sync"
+  - id: "5b-spanner-sync-and-kms-skill-publish"
     name: "python:3.12-slim-bookworm"
     entrypoint: "bash"
     args:
       - "-ceu"
       - |
-        pip install --no-cache-dir --quiet pyyaml pydantic google-cloud-spanner
+        pip install --no-cache-dir --quiet pyyaml pydantic cryptography google-cloud-spanner google-cloud-kms google-cloud-storage
         DEMO_FLAG=""
         if [[ "${_ENVIRONMENT}" == "nonprod" && "${_SPANNER_SEED_DEMO}" == "true" ]]; then
           DEMO_FLAG="--seed-demo"
@@ -187,12 +191,53 @@ steps:
           --database "${_SPANNER_DATABASE}" \
           $${DEMO_FLAG}
 
-  - id: "6-smoke-verify-cloud-run-and-print-ide-wiring"
+        echo "[KMS Publish] Signing & publishing all 10 deterministic skill ZIPs to GCS..."
+        python3 scripts/sign_and_publish_skills.py \
+          --toolkit-root . \
+          --project "${_GCP_PROJECT}" \
+          --location "${_GCP_REGION}" \
+          --keyring "ai-sdlc-keyring-${_ENVIRONMENT}" \
+          --key "ai-sdlc-skill-p256-${_ENVIRONMENT}" \
+          --bucket "${_GCP_PROJECT}-ai-sdlc-skills-${_ENVIRONMENT}"
+
+  - id: "5c-deploy-adk-agent-runtime"
+    name: "python:3.12-slim-bookworm"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        pip install --no-cache-dir --quiet google-auth requests
+        AGENT_DIGEST="$$(cat /workspace/.agent_digest)"
+        python3 scripts/deploy_agent_runtime.py \
+          --project "${_GCP_PROJECT}" \
+          --region "${_AI_REGION}" \
+          --display-name "${_AGENT_RESOURCE_NAME}" \
+          --image-uri "$${AGENT_DIGEST}" \
+          --service-account "ai-sdlc-agent-${_ENVIRONMENT}@${_GCP_PROJECT}.iam.gserviceaccount.com" \
+          --env "GCP_PROJECT=${_GCP_PROJECT}" \
+          --env "AI_REGION=${_AI_REGION}" \
+          --env "MODEL_LOCATION=${_MODEL_LOCATION}" \
+          --env "SPANNER_INSTANCE=${_SPANNER_INSTANCE}" \
+          --env "SPANNER_DATABASE=${_SPANNER_DATABASE}" \
+          --env "MODEL_ARMOR_TEMPLATE_ID=projects/${_GCP_PROJECT}/locations/${_AI_REGION}/templates/ai-sdlc-saif-guardrail-${_ENVIRONMENT}" \
+          --env "ENABLE_AGENT_CODEMENDER=${_ENABLE_CODEMENDER}" \
+          --env "ENABLE_AGENT_AUTONOMOUS_CODER=${_ENABLE_AUTONOMOUS_CODER}" \
+          --out-file /workspace/.agent_engine_resource
+
+  - id: "6-wire-agent-and-smoke-verify"
     name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
     entrypoint: "bash"
     args:
       - "-ceu"
       - |
+        AGENT_ENGINE_RES="$$(cat /workspace/.agent_engine_resource)"
+        echo "[Wire] Updating ${_MIDDLEWARE_SERVICE} with AGENT_ENGINE_RESOURCE_NAME=$${AGENT_ENGINE_RES}"
+        gcloud run services update "${_MIDDLEWARE_SERVICE}" \
+          --project="${_GCP_PROJECT}" \
+          --region="${_GCP_REGION}" \
+          --update-env-vars="AGENT_ENGINE_RESOURCE_NAME=$${AGENT_ENGINE_RES}" \
+          --quiet
+
         fetch_oidc_token() {
           local aud="$$1"
           local sa_email
@@ -213,20 +258,37 @@ steps:
         }
         MW_URL="$$(gcloud run services describe "${_MIDDLEWARE_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"
         HITL_URL="$$(gcloud run services describe "${_HITL_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"
-        echo "[Smoke Test] Verifying Middleware $${MW_URL}/health ..."
         MW_TOKEN="$$(fetch_oidc_token "$${MW_URL}")"
+        HITL_TOKEN="$$(fetch_oidc_token "$${HITL_URL}")"
+
+        echo "[Smoke 1/4] Verifying Middleware $${MW_URL}/health ..."
         curl -fsS -H "Authorization: Bearer $${MW_TOKEN}" "$${MW_URL}/health"
         echo ""
-        echo "[Smoke Test] Verifying HITL Gate $${HITL_URL}/health ..."
-        HITL_TOKEN="$$(fetch_oidc_token "$${HITL_URL}")"
+
+        echo "[Smoke 2/4] Verifying HITL Gate $${HITL_URL}/health ..."
         curl -fsS -H "Authorization: Bearer $${HITL_TOKEN}" "$${HITL_URL}/health"
         echo ""
+
+        echo "[Smoke 3/4] Verifying live Spanner via POST /mcp query_governing_policies ..."
+        curl -fsS -X POST "$${MW_URL}/mcp" \
+          -H "X-Serverless-Authorization: Bearer $${MW_TOKEN}" \
+          -H "Authorization: Bearer smoke-test-verified-session" \
+          -H "Content-Type: application/json" \
+          -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query_governing_policies","arguments":{"framework":"ALL"}}}' \
+          | head -c 500
+        echo ""
+
+        echo "[Smoke 4/4] Verifying KMS-signed /v1/catalog & /v1/skills/private-ai-sdlc.zip ..."
+        curl -fsS -H "X-Serverless-Authorization: Bearer $${MW_TOKEN}" -H "Authorization: Bearer smoke-test-verified-session" "$${MW_URL}/v1/catalog" | head -c 300
+        echo ""
+        curl -fsS -I -H "X-Serverless-Authorization: Bearer $${MW_TOKEN}" -H "Authorization: Bearer smoke-test-verified-session" "$${MW_URL}/v1/skills/private-ai-sdlc.zip" | grep -i "x-ai-sdlc-kms-signature"
+
         echo "===================================================================="
         echo "DEPLOYMENT VERIFIED (${_ENVIRONMENT} @ ${_GCP_PROJECT} / ${_GCP_REGION})"
         echo "Profile: ${_TOOLKIT_PROFILE} | AI Region: ${_AI_REGION} | Models: ${_MODEL_LOCATION}"
-        echo "Agent Runtime: ${_AGENT_RESOURCE_NAME} (CodeMender=${_ENABLE_CODEMENDER}, Coder=${_ENABLE_AUTONOMOUS_CODER}, KMS=${_REQUIRE_KMS_SIGNATURE}, SkillsLoc=${_REGISTRY_SKILLS_LOCATION})"
+        echo "Agent Runtime: $${AGENT_ENGINE_RES} (CodeMender=${_ENABLE_CODEMENDER}, Coder=${_ENABLE_AUTONOMOUS_CODER}, KMS=${_REQUIRE_KMS_SIGNATURE}, SkillsLoc=${_REGISTRY_SKILLS_LOCATION})"
         echo "Unified MCP Facade URL: $${MW_URL}/mcp"
         echo "HITL Policy Gate URL:   $${HITL_URL}"
         echo "Wire your IDE:"
-        echo "  ./scripts/wire-ide.sh --ide all --target-dir /path/to/repo --mcp-url $${MW_URL}/mcp"
+        echo "  ./scripts/wire-ide.sh --scope user --ide all --mcp-url $${MW_URL}/mcp --verify"
         echo "===================================================================="

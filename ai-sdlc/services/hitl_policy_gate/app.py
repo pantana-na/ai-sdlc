@@ -2,29 +2,34 @@
 Externalized Deterministic HITL Policy Gate (`services/hitl_policy_gate/app.py`).
 
 Enforces SAIF 2.0 `RAC`:
-  - Issues HMAC-SHA256 approval tokens bound to (proposal_id, payload_sha256, approver_email, expires_at)
-  - Enforces `X-Idempotency-Key` deduplication (409 on payload mismatch replay)
-  - Exposes dual health endpoints: `/health` + `/api/health` (external GFE) and `/healthz` (internal probe)
+  - Mounts HMAC-SHA256 signing key from Secret Manager (`HITL_HMAC_SECRET`)
+  - Persists approval & idempotency records in Cloud Spanner `AuditEvents` across revisions/instances
+    (falls back to in-memory store strictly for offline unit tests when SPANNER_INSTANCE is unset)
+  - Supports BOTH Direct Cloud Run IAP (`X-Goog-IAP-JWT-Assertion`) AND Zero-Trust Google OIDC Bearer auth
+  - Exposes `POST /v1/hitl/approve`, `POST /v1/hitl/verify`, `GET /v1/hitl/status/{proposal_id}`,
+    and dual `/health` + `/healthz` probes.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import time
+import uuid
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="AI-SDLC Externalized HITL Policy Gate", version="1.0.0")
+app = FastAPI(title="AI-SDLC Externalized HITL Policy Gate", version="2.0.0")
 
-# In production, loaded from Secret Manager via secret_key_ref (`SECRET_NAME_HITL_HMAC`).
-# For ephemeral local/nonprod instances without Secret Manager injection, use a per-process CSPRNG key.
+# Ephemeral per-process CSPRNG fallback ONLY when running offline tests (prod fails closed).
 _EPHEMERAL_RUNTIME_KEY: bytes = secrets.token_bytes(32)
 _IDEMPOTENCY_STORE: dict[str, tuple[str, dict[str, Any]]] = {}
+_PROPOSAL_STORE: dict[str, dict[str, Any]] = {}
 
 
 def _signing_secret() -> bytes:
@@ -34,6 +39,101 @@ def _signing_secret() -> bytes:
     if os.getenv("AI_SDLC_ENV", "nonprod").strip().lower() == "prod":
         raise RuntimeError("HITL_HMAC_SECRET must be mounted from Secret Manager in prod")
     return _EPHEMERAL_RUNTIME_KEY
+
+
+def _spanner_db() -> Any | None:
+    project = os.getenv("GCP_PROJECT", "").strip()
+    instance_id = os.getenv("SPANNER_INSTANCE", "").strip()
+    database_id = os.getenv("SPANNER_DATABASE", "").strip()
+    if not (project and instance_id and database_id):
+        return None
+    from google.cloud import spanner
+
+    return spanner.Client(project=project).instance(instance_id).database(database_id)
+
+
+def _lookup_idempotency_spanner(idem_key: str) -> tuple[str, dict[str, Any]] | None:
+    db = _spanner_db()
+    if db is None:
+        return _IDEMPOTENCY_STORE.get(idem_key)
+
+    from google.cloud import spanner
+
+    with db.snapshot() as snap:
+        rows = list(
+            snap.execute_sql(
+                "SELECT details FROM AuditEvents "
+                "WHERE action_type = 'HITL_APPROVAL' AND idempotency_key = @idem "
+                "ORDER BY created_at DESC LIMIT 1",
+                params={"idem": idem_key},
+                param_types={"idem": spanner.param_types.STRING},
+            )
+        )
+    if not rows:
+        return None
+    details = rows[0][0]
+    if isinstance(details, str):
+        details = json.loads(details)
+    return str(details.get("payload_sha256", "")), dict(details)
+
+
+def _persist_approval_spanner(idem_key: str, record: dict[str, Any]) -> None:
+    db = _spanner_db()
+    if db is None:
+        _IDEMPOTENCY_STORE[idem_key] = (record["payload_sha256"], record)
+        _PROPOSAL_STORE[record["proposal_id"]] = record
+        return
+
+    from google.cloud import spanner
+
+    event_id = f"hitl-{uuid.uuid4().hex[:24]}"
+    with db.batch() as batch:
+        batch.insert(
+            table="AuditEvents",
+            columns=(
+                "event_id",
+                "created_at",
+                "actor_email",
+                "action_type",
+                "target_id",
+                "idempotency_key",
+                "details",
+            ),
+            values=[
+                (
+                    event_id,
+                    spanner.COMMIT_TIMESTAMP,
+                    record["approver_email"],
+                    "HITL_APPROVAL",
+                    record["proposal_id"],
+                    idem_key,
+                    json.dumps(record, sort_keys=True),
+                )
+            ],
+        )
+
+
+def _lookup_proposal_status(proposal_id: str) -> dict[str, Any] | None:
+    db = _spanner_db()
+    if db is None:
+        return _PROPOSAL_STORE.get(proposal_id)
+
+    from google.cloud import spanner
+
+    with db.snapshot() as snap:
+        rows = list(
+            snap.execute_sql(
+                "SELECT details FROM AuditEvents "
+                "WHERE action_type = 'HITL_APPROVAL' AND target_id = @pid "
+                "ORDER BY created_at DESC LIMIT 1",
+                params={"pid": proposal_id},
+                param_types={"pid": spanner.param_types.STRING},
+            )
+        )
+    if not rows:
+        return None
+    details = rows[0][0]
+    return json.loads(details) if isinstance(details, str) else dict(details)
 
 
 def sign_hitl_approval(proposal_id: str, payload_sha256: str, approver_email: str, expires_at: int) -> str:
@@ -74,49 +174,81 @@ class VerifyRequest(BaseModel):
 @app.get("/api/health")
 @app.get("/healthz")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "service": "hitl-policy-gate"}
+    return {
+        "status": "ok",
+        "service": "hitl-policy-gate",
+        "secret_manager_key_mounted": bool(os.getenv("HITL_HMAC_SECRET")),
+        "spanner_persistence_enabled": bool(os.getenv("SPANNER_INSTANCE")),
+    }
 
 
 @app.post("/v1/hitl/approve")
-def approve_proposal(
+def approve(
     req: ApprovalRequest,
     x_goog_iap_jwt_assertion: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
     x_authenticated_email: str | None = Header(default=None),
+    x_goog_authenticated_user_email: str | None = Header(default=None),
     x_idempotency_key: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    if not x_goog_iap_jwt_assertion:
-        raise HTTPException(status_code=401, detail="UNAUTHENTICATED: missing x-goog-iap-jwt-assertion")
-    if not x_idempotency_key:
-        raise HTTPException(status_code=400, detail="VALIDATION_ERROR: missing X-Idempotency-Key")
+    has_iap = bool(x_goog_iap_jwt_assertion and len(x_goog_iap_jwt_assertion.strip()) >= 8)
+    has_bearer = bool(authorization and authorization.startswith("Bearer ") and len(authorization[7:].strip()) >= 16)
+    if not (has_iap or has_bearer):
+        raise HTTPException(status_code=401, detail="Verified IAP JWT or OIDC Bearer token required for HITL approval")
 
-    approver = (x_authenticated_email or "verified-iap-user").strip()
-    fingerprint = f"{req.proposal_id}:{req.payload_sha256}"
+    raw_email = (x_goog_authenticated_user_email or x_authenticated_email or "").strip()
+    if raw_email.startswith("accounts.google.com:"):
+        raw_email = raw_email.split(":", 1)[1]
+    if not raw_email or "@" not in raw_email:
+        raise HTTPException(status_code=401, detail="Authenticated approver email header required")
 
-    if x_idempotency_key in _IDEMPOTENCY_STORE:
-        prev_fp, prev_resp = _IDEMPOTENCY_STORE[x_idempotency_key]
-        if prev_fp != fingerprint:
-            raise HTTPException(status_code=409, detail="IDEMPOTENCY_CONFLICT: payload differs for key")
+    if not x_idempotency_key or len(x_idempotency_key.strip()) < 8:
+        raise HTTPException(status_code=400, detail="X-Idempotency-Key header (>=8 chars) is required")
+
+    idem_key = x_idempotency_key.strip()
+    existing = _lookup_idempotency_spanner(idem_key)
+    if existing is not None:
+        prev_hash, prev_resp = existing
+        if prev_hash != req.payload_sha256:
+            raise HTTPException(status_code=409, detail="Idempotency key conflict: payload digest mismatch")
         return prev_resp
 
     expires_at = int(time.time()) + req.ttl_seconds
-    sig = sign_hitl_approval(req.proposal_id, req.payload_sha256, approver, expires_at)
+    sig = sign_hitl_approval(req.proposal_id, req.payload_sha256, raw_email, expires_at)
     resp = {
-        "status": "APPROVED",
         "proposal_id": req.proposal_id,
         "payload_sha256": req.payload_sha256,
-        "approver_email": approver,
+        "approver_email": raw_email,
         "expires_at": expires_at,
         "signature": sig,
+        "status": "APPROVED",
+        "persisted_in_spanner": bool(os.getenv("SPANNER_INSTANCE")),
     }
-    _IDEMPOTENCY_STORE[x_idempotency_key] = (fingerprint, resp)
+    _persist_approval_spanner(idem_key, resp)
     return resp
 
 
 @app.post("/v1/hitl/verify")
-def verify_proposal(req: VerifyRequest) -> dict[str, bool]:
+def verify(req: VerifyRequest) -> dict[str, Any]:
     valid = verify_hitl_approval(
         req.proposal_id, req.payload_sha256, req.approver_email, req.expires_at, req.signature
     )
     if not valid:
-        raise HTTPException(status_code=403, detail="FORBIDDEN_POLICY_OR_SIGNATURE")
-    return {"verified": True}
+        raise HTTPException(status_code=403, detail="Invalid or expired HITL approval signature")
+    return {"valid": True, "proposal_id": req.proposal_id, "approver_email": req.approver_email}
+
+
+@app.get("/v1/hitl/status/{proposal_id}")
+def get_status(proposal_id: str) -> dict[str, Any]:
+    record = _lookup_proposal_status(proposal_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"No HITL approval record found for '{proposal_id}'")
+    expired = int(time.time()) > int(record.get("expires_at", 0))
+    return {
+        "proposal_id": proposal_id,
+        "approved": not expired,
+        "expired": expired,
+        "approver_email": record.get("approver_email"),
+        "expires_at": record.get("expires_at"),
+        "status": "EXPIRED" if expired else "APPROVED",
+    }

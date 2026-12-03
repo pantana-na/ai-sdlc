@@ -8,7 +8,17 @@ COPY pyproject.toml ./
 COPY services/ ./services/
 COPY distribution/ ./distribution/
 
-RUN pip install --no-cache-dir fastapi==0.165.0 uvicorn==0.55.0 pydantic==2.14.4 pyyaml==6.0.4 cryptography==51.0.0 httpx==0.29.0 \
+RUN pip install --no-cache-dir \
+    fastapi==0.165.0 \
+    uvicorn==0.55.0 \
+    pydantic==2.14.4 \
+    pyyaml==6.0.4 \
+    cryptography==51.0.0 \
+    httpx==0.29.0 \
+    google-cloud-spanner \
+    google-cloud-storage \
+    google-auth \
+    requests \
     && chown -R appuser:appuser /app
 
 USER appuser

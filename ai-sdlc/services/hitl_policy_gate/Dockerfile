@@ -6,7 +6,11 @@ WORKDIR /app
 
 COPY services/ ./services/
 
-RUN pip install --no-cache-dir fastapi==0.165.0 uvicorn==0.55.0 pydantic==2.14.4 \
+RUN pip install --no-cache-dir \
+    fastapi==0.165.0 \
+    uvicorn==0.55.0 \
+    pydantic==2.14.4 \
+    google-cloud-spanner \
     && chown -R appuser:appuser /app
 
 USER appuser

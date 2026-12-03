@@ -38,10 +38,10 @@ resource "google_service_account" "hitl_sa" {
   display_name = "AI-SDLC Externalized HITL Policy Gate (${var.environment})"
 }
 
-resource "google_service_account" "agent_runtime_sa" {
-  count        = local.provision_cloud ? 1 : 0
-  account_id   = "ai-sdlc-agent-${var.environment}"
-  display_name = "AI-SDLC ADK 2.0 Agent Runtime (${var.environment})"
+# Agent Runtime SA bootstrapped idempotently by deploy.sh so Vertex AI / Model Armor roles exist pre-deploy
+data "google_service_account" "agent_runtime_sa" {
+  count      = local.provision_cloud ? 1 : 0
+  account_id = "ai-sdlc-agent-${var.environment}"
 }
 
 resource "google_service_account" "mcp_persona_sa" {
@@ -50,12 +50,20 @@ resource "google_service_account" "mcp_persona_sa" {
   display_name = "AI-SDLC MCP Toolbox ${each.key} (${var.environment})"
 }
 
+# Allow Cloud Build SA to act as Agent Runtime SA when deploying Vertex AI Agent Engine
+resource "google_service_account_iam_member" "cb_act_as_agent_runtime" {
+  count              = local.provision_cloud ? 1 : 0
+  service_account_id = data.google_service_account.agent_runtime_sa[0].name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${data.google_project.current.number}-compute@developer.gserviceaccount.com"
+}
+
 # Repo-level Artifact Registry IAM for materialized Agent Platform service agents & workload SA
 resource "google_artifact_registry_repository_iam_member" "agent_platform_service_agents" {
   for_each = local.provision_cloud ? toset([
     "serviceAccount:service-${data.google_project.current.number}@gcp-sa-aiplatform-re.iam.gserviceaccount.com",
     "serviceAccount:service-${data.google_project.current.number}@gcp-sa-aiplatform.iam.gserviceaccount.com",
-    "serviceAccount:${google_service_account.agent_runtime_sa[0].email}",
+    "serviceAccount:${data.google_service_account.agent_runtime_sa[0].email}",
   ]) : toset([])
   project    = var.project_id
   location   = var.gcp_region
@@ -85,28 +93,53 @@ resource "google_spanner_database" "sdlc_graph_db" {
   enable_drop_protection   = var.environment == "prod"
 }
 
-# 4. Per-Secret Secret Manager Isolation (Fixes Broad Project-Level IAM Gap)
-resource "google_secret_manager_secret" "persona_tools_yaml" {
+# Database-scoped Spanner IAM for Middleware, HITL Gate, Agent Runtime & 3 Persona Toolboxes
+resource "google_spanner_database_iam_member" "core_spanner_users" {
+  for_each = local.provision_cloud ? toset([
+    "serviceAccount:${google_service_account.middleware_sa[0].email}",
+    "serviceAccount:${google_service_account.hitl_sa[0].email}",
+    "serviceAccount:${data.google_service_account.agent_runtime_sa[0].email}",
+  ]) : toset([])
+  instance = google_spanner_instance.sdlc_graph[0].name
+  database = google_spanner_database.sdlc_graph_db[0].name
+  role     = "roles/spanner.databaseUser"
+  member   = each.value
+}
+
+resource "google_spanner_database_iam_member" "persona_toolbox_spanner_users" {
+  for_each = local.personas
+  instance = google_spanner_instance.sdlc_graph[0].name
+  database = google_spanner_database.sdlc_graph_db[0].name
+  role     = "roles/spanner.databaseUser"
+  member   = "serviceAccount:${google_service_account.mcp_persona_sa[each.key].email}"
+}
+
+# 4. Per-Secret Secret Manager Isolation (Bootstrapped with v1 by deploy.sh for clean first boot)
+data "google_secret_manager_secret" "persona_tools_yaml" {
   for_each  = local.personas
   secret_id = "ai-sdlc-tools-${each.key}-${var.environment}"
-  labels    = var.labels
-  replication {
-    user_managed {
-      replicas {
-        location = var.gcp_region
-      }
-    }
-  }
 }
 
 resource "google_secret_manager_secret_iam_member" "persona_secret_accessor" {
   for_each  = local.personas
-  secret_id = google_secret_manager_secret.persona_tools_yaml[each.key].id
+  secret_id = data.google_secret_manager_secret.persona_tools_yaml[each.key].id
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${google_service_account.mcp_persona_sa[each.key].email}"
 }
 
-# 5. Cloud KMS Asymmetric Signing Key (Bootstrapped idempotently by deploy.sh; KMS is non-deletable in GCP)
+data "google_secret_manager_secret" "hitl_hmac_key" {
+  count     = local.provision_cloud ? 1 : 0
+  secret_id = "ai-sdlc-hitl-signing-key-${var.environment}"
+}
+
+resource "google_secret_manager_secret_iam_member" "hitl_hmac_accessor" {
+  count     = local.provision_cloud ? 1 : 0
+  secret_id = data.google_secret_manager_secret.hitl_hmac_key[0].id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.hitl_sa[0].email}"
+}
+
+# 5. Cloud KMS Asymmetric Signing Key + Regional Signed Skills Registry GCS Bucket
 data "google_kms_key_ring" "toolkit" {
   count    = local.provision_cloud ? 1 : 0
   name     = "ai-sdlc-keyring-${var.environment}"
@@ -117,6 +150,13 @@ data "google_kms_crypto_key" "skill_signing_key" {
   count    = local.provision_cloud ? 1 : 0
   name     = "ai-sdlc-skill-p256-${var.environment}"
   key_ring = data.google_kms_key_ring.toolkit[0].id
+}
+
+resource "google_kms_crypto_key_iam_member" "middleware_kms_pubkey_viewer" {
+  count         = local.provision_cloud ? 1 : 0
+  crypto_key_id = data.google_kms_crypto_key.skill_signing_key[0].id
+  role          = "roles/cloudkms.publicKeyViewer"
+  member        = "serviceAccount:${google_service_account.middleware_sa[0].email}"
 }
 
 resource "google_kms_crypto_key" "cmek_key" {
@@ -130,6 +170,23 @@ resource "google_kms_crypto_key" "cmek_key" {
     algorithm        = "GOOGLE_SYMMETRIC_ENCRYPTION"
     protection_level = "HSM"
   }
+}
+
+resource "google_storage_bucket" "skills_registry" {
+  count                       = local.provision_cloud ? 1 : 0
+  name                        = "${var.project_id}-ai-sdlc-skills-${var.environment}"
+  location                    = var.gcp_region
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+  force_destroy               = var.environment != "prod"
+  labels                      = var.labels
+}
+
+resource "google_storage_bucket_iam_member" "middleware_skills_reader" {
+  count  = local.provision_cloud ? 1 : 0
+  bucket = google_storage_bucket.skills_registry[0].name
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:${google_service_account.middleware_sa[0].email}"
 }
 
 # 6. Cloud DLP Inspect Template + Model Armor Template (Explicitly Bound via sdp_settings!)
@@ -158,8 +215,7 @@ resource "google_model_armor_template" "saif_4pt_guardrail" {
       filter_enforcement = "ENABLED"
       confidence_level   = "LOW_AND_ABOVE"
     }
-    # Malicious URI filter is currently supported only in select US/EU regions (not asia-southeast1).
-    # Outbound URL allowlisting & markdown exfil stripping are additionally enforced in ADK callback Point 4.
+    # Malicious URI filter is supported in select US/EU regions; SG relies on ADK Point-4 URL allowlist.
     dynamic "malicious_uri_filter_settings" {
       for_each = contains(["us-central1", "us-east4", "us-west1", "europe-west4"], var.ai_region) ? [1] : []
       content {
@@ -174,7 +230,132 @@ resource "google_model_armor_template" "saif_4pt_guardrail" {
   }
 }
 
-# 7. Cloud Run Unified MCP Middleware (Pattern 1B Direct IAP Default / Pattern 1A Toggle)
+# 7. Cloud Run Externalized HITL Policy Gate (Secret Manager HMAC Key + Spanner AuditEvents Persistence)
+resource "google_cloud_run_v2_service" "hitl_policy_gate" {
+  count               = local.provision_cloud ? 1 : 0
+  name                = var.hitl_service_name
+  location            = var.gcp_region
+  labels              = var.labels
+  deletion_protection = var.environment == "prod"
+  ingress             = local.enable_alb_waf ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_ALL"
+
+  template {
+    service_account = google_service_account.hitl_sa[0].email
+    scaling {
+      min_instance_count = var.cloud_run_min_instances
+      max_instance_count = var.cloud_run_max_instances
+    }
+    containers {
+      image = var.hitl_image_digest
+      resources {
+        limits = {
+          cpu    = tostring(var.cloud_run_cpu)
+          memory = var.cloud_run_memory
+        }
+        startup_cpu_boost = true
+      }
+      env {
+        name  = "AI_SDLC_ENV"
+        value = var.environment
+      }
+      env {
+        name  = "GCP_PROJECT"
+        value = var.project_id
+      }
+      env {
+        name  = "SPANNER_INSTANCE"
+        value = google_spanner_instance.sdlc_graph[0].name
+      }
+      env {
+        name  = "SPANNER_DATABASE"
+        value = google_spanner_database.sdlc_graph_db[0].name
+      }
+      env {
+        name = "HITL_HMAC_SECRET"
+        value_source {
+          secret_key_ref {
+            secret  = data.google_secret_manager_secret.hitl_hmac_key[0].secret_id
+            version = "latest"
+          }
+        }
+      }
+      startup_probe {
+        http_get { path = "/healthz" }
+      }
+      liveness_probe {
+        http_get { path = "/healthz" }
+      }
+    }
+  }
+
+  depends_on = [google_secret_manager_secret_iam_member.hitl_hmac_accessor]
+}
+
+# 8. Three Isolated Cloud Run Per-Persona MCP Toolbox Services (Zero Shared Secret)
+resource "google_cloud_run_v2_service" "mcp_toolbox_persona" {
+  for_each            = local.personas
+  name                = "ai-sdlc-tbx-${local.persona_short_ids[each.key]}-${var.environment}"
+  location            = var.gcp_region
+  labels              = var.labels
+  deletion_protection = var.environment == "prod"
+  ingress             = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+
+  template {
+    service_account = google_service_account.mcp_persona_sa[each.key].email
+    scaling {
+      min_instance_count = 0
+      max_instance_count = var.cloud_run_max_instances
+    }
+    volumes {
+      name = "tools-config"
+      secret {
+        secret = data.google_secret_manager_secret.persona_tools_yaml[each.key].secret_id
+        items {
+          version = "latest"
+          path    = "tools.yaml"
+        }
+      }
+    }
+    containers {
+      image = "us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:latest"
+      args  = ["--config=/secrets/tools.yaml", "--address=0.0.0.0", "--port=8080"]
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "512Mi"
+        }
+        startup_cpu_boost = true
+      }
+      volume_mounts {
+        name       = "tools-config"
+        mount_path = "/secrets"
+      }
+      env {
+        name  = "GCP_PROJECT"
+        value = var.project_id
+      }
+      env {
+        name  = "SPANNER_INSTANCE"
+        value = google_spanner_instance.sdlc_graph[0].name
+      }
+      env {
+        name  = "SPANNER_DATABASE"
+        value = google_spanner_database.sdlc_graph_db[0].name
+      }
+      env {
+        name  = "OAUTH_CLIENT_ID"
+        value = "${var.project_id}-mcp-toolbox.apps.googleusercontent.com"
+      }
+      startup_probe {
+        tcp_socket { port = 8080 }
+      }
+    }
+  }
+
+  depends_on = [google_secret_manager_secret_iam_member.persona_secret_accessor]
+}
+
+# 9. Cloud Run Unified MCP Middleware (Live Spanner + Signed Skills GCS + HITL Gate + Toolbox URLs)
 resource "google_cloud_run_v2_service" "unified_mcp_middleware" {
   count               = local.provision_cloud ? 1 : 0
   name                = var.middleware_service_name
@@ -199,6 +380,54 @@ resource "google_cloud_run_v2_service" "unified_mcp_middleware" {
         startup_cpu_boost = true
       }
       env {
+        name  = "GCP_PROJECT"
+        value = var.project_id
+      }
+      env {
+        name  = "GCP_REGION"
+        value = var.gcp_region
+      }
+      env {
+        name  = "AI_REGION"
+        value = var.ai_region
+      }
+      env {
+        name  = "SPANNER_INSTANCE"
+        value = google_spanner_instance.sdlc_graph[0].name
+      }
+      env {
+        name  = "SPANNER_DATABASE"
+        value = google_spanner_database.sdlc_graph_db[0].name
+      }
+      env {
+        name  = "SKILLS_GCS_BUCKET"
+        value = google_storage_bucket.skills_registry[0].name
+      }
+      env {
+        name  = "KMS_SIGNING_KEY_ID"
+        value = data.google_kms_crypto_key.skill_signing_key[0].id
+      }
+      env {
+        name  = "HITL_GATE_URL"
+        value = google_cloud_run_v2_service.hitl_policy_gate[0].uri
+      }
+      env {
+        name  = "TOOLBOX_ANALYST_URL"
+        value = google_cloud_run_v2_service.mcp_toolbox_persona["impact-analyst"].uri
+      }
+      env {
+        name  = "TOOLBOX_CURATOR_URL"
+        value = google_cloud_run_v2_service.mcp_toolbox_persona["sdd-curator"].uri
+      }
+      env {
+        name  = "TOOLBOX_AUDITOR_URL"
+        value = google_cloud_run_v2_service.mcp_toolbox_persona["security-auditor"].uri
+      }
+      env {
+        name  = "MODEL_ARMOR_TEMPLATE_ID"
+        value = google_model_armor_template.saif_4pt_guardrail[0].id
+      }
+      env {
         name  = "REQUIRE_KMS_SIGNATURE"
         value = tostring(var.require_kms_signature)
       }
@@ -216,41 +445,7 @@ resource "google_cloud_run_v2_service" "unified_mcp_middleware" {
   }
 }
 
-# 8. Cloud Run Externalized HITL Policy Gate
-resource "google_cloud_run_v2_service" "hitl_policy_gate" {
-  count               = local.provision_cloud ? 1 : 0
-  name                = var.hitl_service_name
-  location            = var.gcp_region
-  labels              = var.labels
-  deletion_protection = var.environment == "prod"
-  ingress             = local.enable_alb_waf ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_ALL"
-
-  template {
-    service_account = google_service_account.hitl_sa[0].email
-    scaling {
-      min_instance_count = var.cloud_run_min_instances
-      max_instance_count = var.cloud_run_max_instances
-    }
-    containers {
-      image = var.hitl_image_digest
-      resources {
-        limits = {
-          cpu    = tostring(var.cloud_run_cpu)
-          memory = var.cloud_run_memory
-        }
-        startup_cpu_boost = true
-      }
-      startup_probe {
-        http_get { path = "/healthz" }
-      }
-      liveness_probe {
-        http_get { path = "/healthz" }
-      }
-    }
-  }
-}
-
-# Grant Cloud Run Invoker EXCLUSIVELY to IAP Service Agent & authorized principals (Zero public IAM!)
+# Zero-Trust Cloud Run Invoker IAM (Strictly Scoped; Zero Public Access!)
 resource "google_cloud_run_v2_service_iam_member" "middleware_iap_invoker" {
   count    = local.provision_cloud ? 1 : 0
   project  = var.project_id
@@ -270,7 +465,10 @@ resource "google_cloud_run_v2_service_iam_member" "middleware_authorized_callers
 }
 
 resource "google_cloud_run_v2_service_iam_member" "hitl_authorized_callers" {
-  for_each = local.provision_cloud ? toset(var.iap_allowed_principals) : toset([])
+  for_each = local.provision_cloud ? toset(concat(var.iap_allowed_principals, [
+    "serviceAccount:${google_service_account.middleware_sa[0].email}",
+    "serviceAccount:${data.google_service_account.agent_runtime_sa[0].email}",
+  ])) : toset([])
   project  = var.project_id
   location = var.gcp_region
   name     = google_cloud_run_v2_service.hitl_policy_gate[0].name
@@ -278,7 +476,25 @@ resource "google_cloud_run_v2_service_iam_member" "hitl_authorized_callers" {
   member   = each.value
 }
 
-# 9. Tier-2 Optional Pattern 1A Cloud Armor Security Policy (OWASP Top 10 + Rate Limiting)
+resource "google_cloud_run_v2_service_iam_member" "toolbox_middleware_invokers" {
+  for_each = local.personas
+  project  = var.project_id
+  location = var.gcp_region
+  name     = google_cloud_run_v2_service.mcp_toolbox_persona[each.key].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.middleware_sa[0].email}"
+}
+
+resource "google_cloud_run_v2_service_iam_member" "toolbox_agent_invokers" {
+  for_each = local.personas
+  project  = var.project_id
+  location = var.gcp_region
+  name     = google_cloud_run_v2_service.mcp_toolbox_persona[each.key].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${data.google_service_account.agent_runtime_sa[0].email}"
+}
+
+# 10. Tier-2 Optional Pattern 1A Cloud Armor Security Policy (OWASP Top 10 + Rate Limiting)
 resource "google_compute_security_policy" "tier2_cloud_armor" {
   count       = local.enable_alb_waf ? 1 : 0
   name        = "ai-sdlc-waf-policy-${var.environment}"
@@ -300,7 +516,7 @@ resource "google_compute_security_policy" "tier2_cloud_armor" {
   }
 }
 
-# 10. Cloud Monitoring P50 Latency SLO Alert (ALIGN_PERCENTILE_50 on built-in Cloud Run DISTRIBUTION metric)
+# 11. Cloud Monitoring P50 Latency SLO Alert (ALIGN_PERCENTILE_50 on built-in Cloud Run DISTRIBUTION metric)
 resource "google_monitoring_alert_policy" "agent_quality_slo" {
   count        = local.provision_cloud ? 1 : 0
   display_name = "AI-SDLC MCP & HITL P50 Latency SLO (${var.environment})"
