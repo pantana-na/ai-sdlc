@@ -11,10 +11,11 @@ Exposes Vertex AI Agent Engine (`agent_runtime`) container contract:
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 from agents.adk_runtime import run_adk_turn
@@ -30,8 +31,17 @@ class QueryRequest(BaseModel):
     target_agent: str = "orchestrator"
 
 
-class VertexQueryEnvelope(BaseModel):
-    input: QueryRequest
+def _parse_query_payload(body: dict[str, Any]) -> QueryRequest:
+    """Accept both flat QueryRequest and Vertex Agent Engine `{\"input\": {...}}` envelopes."""
+    inner = body.get("input") if isinstance(body.get("input"), dict) else body
+    prompt = str(inner.get("prompt") or inner.get("message") or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=422, detail="Missing required 'prompt' (or 'message') field")
+    return QueryRequest(
+        session_id=str(inner.get("session_id") or inner.get("user_id") or "default-session"),
+        prompt=prompt,
+        target_agent=str(inner.get("target_agent") or "orchestrator"),
+    )
 
 
 @app.get("/")
@@ -94,10 +104,20 @@ async def _execute_query(req: QueryRequest) -> dict[str, Any]:
 
 
 @app.post("/api/reasoning_engine")
-async def query_agent(req: QueryRequest) -> dict[str, Any]:
-    return await _execute_query(req)
-
-
+@app.post("/api/stream_reasoning_engine")
 @app.post("/query")
-async def query_vertex_envelope(envelope: VertexQueryEnvelope) -> dict[str, Any]:
-    return await _execute_query(envelope.input)
+@app.post("/v1/query")
+async def query_agent(request: Request) -> dict[str, Any]:
+    raw_bytes = await request.body()
+    try:
+        body: Any = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else {}
+        if isinstance(body, str):
+            body = json.loads(body)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON request body: {exc}") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    result = await _execute_query(_parse_query_payload(body))
+    if request.url.path.startswith("/api/"):
+        return {"output": result}
+    return result

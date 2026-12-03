@@ -269,6 +269,15 @@ gcloud builds submit "${TOOLKIT_ROOT}" \
   --config="${TOOLKIT_ROOT}/ci/cloudbuild.toolkit.yaml" \
   --substitutions="${SUBS_CSV}"
 
+# Ensure Unified MCP Middleware SA can invoke Vertex AI Agent Engine (:query)
+MW_SA="ai-sdlc-mw-${ENV_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+if gcloud iam service-accounts describe "${MW_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+    --member="serviceAccount:${MW_SA}" \
+    --role="roles/aiplatform.user" \
+    --condition=None >/dev/null 2>&1 || true
+fi
+
 MW_URL="$(gcloud run services describe "${MW_SVC}" --project="${PROJECT_ID}" --region="${GCP_REGION}" --format='value(status.url)' 2>/dev/null || true)"
 if [[ -n "${MW_URL}" ]]; then
   echo ""

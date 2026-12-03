@@ -101,15 +101,13 @@ def deploy_agent_engine(
             "agentFramework": "google-adk",
             "deploymentSpec": {
                 "env": filtered_env,
-                "minInstances": 0,
+                "minInstances": 1,
                 "maxInstances": 3,
                 "containerConcurrency": 8,
                 "resourceLimits": {"cpu": "2", "memory": "4Gi"},
             },
-            "sourceCodeSpec": {
-                "imageSpec": {
-                    "imageUri": image_uri,
-                }
+            "containerSpec": {
+                "imageUri": image_uri,
             },
         },
     }
@@ -117,7 +115,10 @@ def deploy_agent_engine(
     if existing_name:
         op = _api_request(
             "PATCH",
-            f"https://{region}-aiplatform.googleapis.com/v1beta1/{existing_name}?updateMask=spec",
+            (
+                f"https://{region}-aiplatform.googleapis.com/v1beta1/{existing_name}"
+                "?updateMask=spec.container_spec,spec.deployment_spec,spec.agent_framework"
+            ),
             token,
             spec_body,
         )

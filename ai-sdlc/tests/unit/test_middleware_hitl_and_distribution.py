@@ -357,3 +357,49 @@ def test_discover_mcp_url_and_verify_live_connectivity() -> None:
     res = verify_live_connectivity("http://127.0.0.1:8080/mcp", http_request=_fake_http)
     assert res["ok"] is True
     assert res["tools_count"] == 1
+
+
+def test_scripts_and_agent_envelope_and_oidc_bridge_contracts(monkeypatch) -> None:
+    import agents.main as agent_main
+    import distribution.hooks.mcp_oidc_bridge as oidc_bridge
+    import scripts.deploy_agent_runtime as deploy_agent_mod
+    import scripts.sign_and_publish_skills as sign_skills_mod
+
+    # Ensure scripts.sign_and_publish_skills imports package_skill_deterministic cleanly
+    assert callable(sign_skills_mod.package_skill_deterministic)
+    assert callable(sign_skills_mod.sign_and_publish_all)
+
+    # Ensure deploy_agent_runtime builds containerSpec.imageUri (not invalid sourceCodeSpec.imageSpec.imageUri)
+    captured_payloads: list[dict] = []
+
+    def _fake_api(method: str, url: str, _token: str, payload=None):
+        if method == "GET" and url.endswith("/reasoningEngines"):
+            return {"reasoningEngines": []}
+        if method == "POST":
+            captured_payloads.append(payload)
+            return {"name": "projects/p/locations/r/reasoningEngines/123/operations/op1"}
+        return {"done": True, "response": {"name": "projects/p/locations/r/reasoningEngines/123"}}
+
+    monkeypatch.setattr(deploy_agent_mod, "_get_access_token", lambda: "fake-token")
+    monkeypatch.setattr(deploy_agent_mod, "_api_request", _fake_api)
+    res_name = deploy_agent_mod.deploy_agent_engine(
+        project="p",
+        region="asia-southeast1",
+        display_name="ai-sdlc-orchestrator-nonprod",
+        image_uri="asia-southeast1-docker.pkg.dev/p/repo/agent-runtime@sha256:abc",
+        service_account="ai-sdlc-agent-nonprod@p.iam.gserviceaccount.com",
+        env_vars={"GOOGLE_CLOUD_PROJECT": "p", "SPANNER_INSTANCE": "inst"},
+    )
+    assert res_name == "projects/p/locations/r/reasoningEngines/123"
+    assert captured_payloads[0]["spec"]["containerSpec"]["imageUri"].endswith("@sha256:abc")
+    assert all(e["name"] != "GOOGLE_CLOUD_PROJECT" for e in captured_payloads[0]["spec"]["deploymentSpec"]["env"])
+
+    # Ensure agents/main.py parses both flat QueryRequest and Vertex {"input": {...}} envelope
+    flat = agent_main._parse_query_payload({"prompt": "Analyze policies", "target_agent": "orchestrator"})
+    env = agent_main._parse_query_payload({"class_method": "query", "input": {"message": "Check blast radius", "user_id": "u1"}})
+    assert flat.prompt == "Analyze policies"
+    assert env.prompt == "Check blast radius" and env.session_id == "u1"
+
+    # Ensure mcp_oidc_bridge module exposes forward_jsonrpc & OidcTokenCache cleanly
+    assert callable(oidc_bridge.forward_jsonrpc)
+    assert callable(oidc_bridge.OidcTokenCache().get_token)

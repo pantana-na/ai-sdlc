@@ -424,14 +424,15 @@ async def _invoke_agent_runtime(target_agent: str, prompt: str, session_id: str)
         }
         payload = {"session_id": session_id, "prompt": prompt, "target_agent": target_agent}
     else:
-        url = f"https://{ai_region}-aiplatform.googleapis.com/v1/{engine_resource}:query"
+        url = f"https://{ai_region}-aiplatform.googleapis.com/v1beta1/{engine_resource}:query"
         access_token = _mint_gcp_access_token()
         headers = {
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
         }
         payload = {
-            "input": {"session_id": session_id, "prompt": prompt, "target_agent": target_agent}
+            "class_method": "query",
+            "input": {"session_id": session_id, "prompt": prompt, "target_agent": target_agent},
         }
 
     async with httpx.AsyncClient(timeout=60.0) as client:
@@ -443,7 +444,9 @@ async def _invoke_agent_runtime(target_agent: str, prompt: str, session_id: str)
                 "target_agent": target_agent,
                 "detail": resp.text[:500],
             }
-        return {"status": "OK", "target_agent": target_agent, "agent_output": resp.json()}
+        data = resp.json()
+        unwrapped = data.get("output", data) if isinstance(data, dict) else data
+        return {"status": "OK", "target_agent": target_agent, "agent_output": unwrapped}
 
 
 async def _query_hitl_status(proposal_id: str) -> dict[str, Any]:

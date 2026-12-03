@@ -50,12 +50,16 @@ resource "google_service_account" "mcp_persona_sa" {
   display_name = "AI-SDLC MCP Toolbox ${each.key} (${var.environment})"
 }
 
-# Allow Cloud Build SA to act as Agent Runtime SA when deploying Vertex AI Agent Engine
+# Allow Cloud Build SA & Vertex AI Agent Platform service agents to act as Agent Runtime SA
 resource "google_service_account_iam_member" "cb_act_as_agent_runtime" {
-  count              = local.provision_cloud ? 1 : 0
+  for_each = local.provision_cloud ? toset([
+    "serviceAccount:${data.google_project.current.number}-compute@developer.gserviceaccount.com",
+    "serviceAccount:service-${data.google_project.current.number}@gcp-sa-aiplatform-re.iam.gserviceaccount.com",
+    "serviceAccount:service-${data.google_project.current.number}@gcp-sa-aiplatform.iam.gserviceaccount.com",
+  ]) : toset([])
   service_account_id = data.google_service_account.agent_runtime_sa[0].name
   role               = "roles/iam.serviceAccountUser"
-  member             = "serviceAccount:${data.google_project.current.number}-compute@developer.gserviceaccount.com"
+  member             = each.value
 }
 
 # Repo-level Artifact Registry IAM for materialized Agent Platform service agents & workload SA

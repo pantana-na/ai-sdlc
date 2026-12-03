@@ -27,7 +27,7 @@ if str(TOOLKIT_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLKIT_ROOT))
 
 from distribution.kms_signer import compute_canonical_zip_digest, verify_zip_signature  # noqa: E402
-from scripts.validate_skills_and_plugins import build_deterministic_skill_zip  # noqa: E402
+from scripts.validate_skills_and_plugins import package_skill_deterministic  # noqa: E402
 
 
 def sign_and_publish_all(
@@ -60,7 +60,7 @@ def sign_and_publish_all(
 
     for skill_dir in sorted(p for p in skills_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
         slug = f"private-{skill_dir.name.replace('_', '-')}"
-        zip_bytes = build_deterministic_skill_zip(skill_dir)
+        zip_bytes, _ = package_skill_deterministic(skill_dir)
         digest = compute_canonical_zip_digest(zip_bytes)
 
         sign_resp = kms_client.asymmetric_sign(
