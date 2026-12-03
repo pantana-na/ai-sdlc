@@ -99,15 +99,21 @@ Run `wire-ide.sh` against any customer Git repository to atomically install the 
 
 ### Step 4 — Verify Live Connectivity From Your Workstation
 ```bash
-# 1. Verify /health (via local proxy OR direct OIDC token):
-TOKEN="$(gcloud auth print-identity-token --audiences="${LIVE_MW_URL}")"
+# 1. Verify /health directly via Cloud Run Zero-Trust IAM (user account token):
+TOKEN="$(gcloud auth print-identity-token)"
 curl -fsS -H "Authorization: Bearer ${TOKEN}" "${LIVE_MW_URL}/health"
 
 # 2. Verify all 8 Unified MCP tools are discoverable:
+#    Note: Cloud Run IAM consumes Authorization when it contains a Google OIDC token,
+#    so direct HTTPS curl passes X-Serverless-Authorization (for Cloud Run IAM) + Authorization (for app auth):
 curl -fsS -X POST "${LIVE_MW_URL}/mcp" \
-  -H "Authorization: Bearer ${TOKEN}" \
+  -H "X-Serverless-Authorization: Bearer ${TOKEN}" \
+  -H "Authorization: Bearer ide-session-verified-token" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+
+# 3. Verify unauthenticated access is strictly blocked (expect HTTP 401/403):
+curl -s -o /dev/null -w "Unauthenticated HTTP %{http_code}\n" "${LIVE_MW_URL}/mcp"
 ```
 
 ---

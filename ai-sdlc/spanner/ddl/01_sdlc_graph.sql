@@ -228,23 +228,23 @@ CREATE TABLE ChunkEntityMentions (
   CONSTRAINT fk_cem_chunk FOREIGN KEY (chunk_id) REFERENCES DocumentChunks (chunk_id),
 ) PRIMARY KEY (chunk_id, entity_type, entity_id);
 
--- 3. Bridge Views (INV-05: Explicit SQL SECURITY INVOKER)
+-- 3. Bridge Views (INV-05: Explicit SQL SECURITY INVOKER + Strict Name Resolution + PK Uniqueness)
 
-CREATE VIEW ChunkCitesApiView SQL SECURITY INVOKER AS
-SELECT chunk_id, entity_id AS api_id, confidence
-FROM ChunkEntityMentions WHERE entity_type = 'API';
+CREATE OR REPLACE VIEW ChunkCitesApiView SQL SECURITY INVOKER AS
+SELECT cem.chunk_id, cem.entity_type, cem.entity_id AS api_id, cem.confidence
+FROM ChunkEntityMentions AS cem WHERE cem.entity_type = 'API';
 
-CREATE VIEW ChunkCitesServiceView SQL SECURITY INVOKER AS
-SELECT chunk_id, entity_id AS service_id, confidence
-FROM ChunkEntityMentions WHERE entity_type = 'SERVICE';
+CREATE OR REPLACE VIEW ChunkCitesServiceView SQL SECURITY INVOKER AS
+SELECT cem.chunk_id, cem.entity_type, cem.entity_id AS service_id, cem.confidence
+FROM ChunkEntityMentions AS cem WHERE cem.entity_type = 'SERVICE';
 
-CREATE VIEW ChunkCitesReqView SQL SECURITY INVOKER AS
-SELECT chunk_id, entity_id AS req_id, confidence
-FROM ChunkEntityMentions WHERE entity_type = 'REQ';
+CREATE OR REPLACE VIEW ChunkCitesReqView SQL SECURITY INVOKER AS
+SELECT cem.chunk_id, cem.entity_type, cem.entity_id AS req_id, cem.confidence
+FROM ChunkEntityMentions AS cem WHERE cem.entity_type = 'REQ';
 
-CREATE VIEW ChunkCitesSpecView SQL SECURITY INVOKER AS
-SELECT chunk_id, entity_id AS spec_id, confidence
-FROM ChunkEntityMentions WHERE entity_type = 'SPEC';
+CREATE OR REPLACE VIEW ChunkCitesSpecView SQL SECURITY INVOKER AS
+SELECT cem.chunk_id, cem.entity_type, cem.entity_id AS spec_id, cem.confidence
+FROM ChunkEntityMentions AS cem WHERE cem.entity_type = 'SPEC';
 
 -- 4. Unified Property Graph Definition (INV-02, INV-03, INV-04)
 
@@ -316,22 +316,22 @@ CREATE PROPERTY GRAPH SdlcGraph
       DESTINATION KEY (req_id) REFERENCES Requirements (req_id)
       LABEL VIOLATES_REQ,
     ChunkCitesApiView
-      KEY (chunk_id, api_id)
+      KEY (chunk_id, entity_type, api_id)
       SOURCE KEY (chunk_id) REFERENCES DocumentChunks (chunk_id)
       DESTINATION KEY (api_id) REFERENCES Apis (api_id)
       LABEL CITES_API,
     ChunkCitesServiceView
-      KEY (chunk_id, service_id)
+      KEY (chunk_id, entity_type, service_id)
       SOURCE KEY (chunk_id) REFERENCES DocumentChunks (chunk_id)
       DESTINATION KEY (service_id) REFERENCES Services (service_id)
       LABEL CITES_SERVICE,
     ChunkCitesReqView
-      KEY (chunk_id, req_id)
+      KEY (chunk_id, entity_type, req_id)
       SOURCE KEY (chunk_id) REFERENCES DocumentChunks (chunk_id)
       DESTINATION KEY (req_id) REFERENCES Requirements (req_id)
       LABEL CITES_REQ,
     ChunkCitesSpecView
-      KEY (chunk_id, spec_id)
+      KEY (chunk_id, entity_type, spec_id)
       SOURCE KEY (chunk_id) REFERENCES DocumentChunks (chunk_id)
       DESTINATION KEY (spec_id) REFERENCES Specs (spec_id)
       LABEL CITES_SPEC

@@ -143,10 +143,22 @@ steps:
         echo "[Spanner DDL] Applying industry-agnostic SdlcGraph DDL idempotently..."
         for ddl in spanner/ddl/01_sdlc_graph.sql spanner/ddl/02_indexes_and_fts.sql spanner/ddl/03_fgac_roles_views.sql; do
           echo "  -> Applying $${ddl}"
-          gcloud spanner databases ddl update "${_SPANNER_DATABASE}" \
+          set +e
+          DDL_OUT="$$(gcloud spanner databases ddl update "${_SPANNER_DATABASE}" \
             --project="${_GCP_PROJECT}" \
             --instance="${_SPANNER_INSTANCE}" \
-            --ddl-file="$${ddl}" || echo "  [INFO] $${ddl} already applied or partially exists"
+            --ddl-file="$${ddl}" 2>&1)"
+          DDL_RC=$$?
+          set -e
+          echo "$${DDL_OUT}"
+          if [[ $${DDL_RC} -ne 0 ]]; then
+            if echo "$${DDL_OUT}" | grep -Eqi "already exists|duplicate name"; then
+              echo "  [INFO] $${ddl} already applied (idempotent)"
+            else
+              echo "  [FAIL] $${ddl} failed with real DDL error (exit $${DDL_RC})" >&2
+              exit $${DDL_RC}
+            fi
+          fi
         done
 
         echo "[Secrets] Uploading per-persona sliced MCP Toolbox YAMLs..."
@@ -181,14 +193,20 @@ steps:
     args:
       - "-ceu"
       - |
+        fetch_oidc_token() {
+          local aud="$$1"
+          curl -fsS -H "Metadata-Flavor: Google" \
+            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience=$${aud}" \
+            2>/dev/null || gcloud auth print-identity-token --audiences="$${aud}"
+        }
         MW_URL="$$(gcloud run services describe "${_MIDDLEWARE_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"
         HITL_URL="$$(gcloud run services describe "${_HITL_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"
         echo "[Smoke Test] Verifying Middleware $${MW_URL}/health ..."
-        MW_TOKEN="$$(gcloud auth print-identity-token --audiences="$${MW_URL}")"
+        MW_TOKEN="$$(fetch_oidc_token "$${MW_URL}")"
         curl -fsS -H "Authorization: Bearer $${MW_TOKEN}" "$${MW_URL}/health"
         echo ""
         echo "[Smoke Test] Verifying HITL Gate $${HITL_URL}/health ..."
-        HITL_TOKEN="$$(gcloud auth print-identity-token --audiences="$${HITL_URL}")"
+        HITL_TOKEN="$$(fetch_oidc_token "$${HITL_URL}")"
         curl -fsS -H "Authorization: Bearer $${HITL_TOKEN}" "$${HITL_URL}/health"
         echo ""
         echo "===================================================================="

@@ -41,9 +41,9 @@ gcloud run services proxy ai-sdlc-mcp-middleware-nonprod \
 # 4. Wire customer IDEs (Antigravity, Claude Code, VS Code/Copilot, OpenAI Codex) in 1 command
 ./scripts/wire-ide.sh --ide all --target-dir /path/to/customer-repo --mcp-url http://127.0.0.1:8080/mcp
 
-# 5. Run full local verification (47 Unit + Hypothesis PBT tests + ruff)
+# 5. Run full local verification (47 Unit + Hypothesis PBT tests + ruff with Bandit S-rules)
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/pytest -v && .venv/bin/ruff check .
+.venv/bin/pytest -v && .venv/bin/ruff check scripts/ spanner/ services/ agents/ sandboxes/ distribution/ evals/ tests/
 ```
 
 See **[`ai-sdlc/README.md`](./ai-sdlc/README.md)** (including step-by-step live IDE verification & OIDC token tests) and **[`ai-sdlc/AGENTS.md`](./ai-sdlc/AGENTS.md)** for complete operational details.
