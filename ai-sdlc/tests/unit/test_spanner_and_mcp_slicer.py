@@ -31,6 +31,8 @@ def test_spanner_ddl_enforces_invariants_and_zero_acme_hardcoding() -> None:
     assert "CREATE TABLE SecurityFindings" in ddl_01
     assert "CREATE VECTOR INDEX DocumentChunksEmbeddingIdx" in ddl_02
     assert "MATCH TRAIL" in ddl_04
+    assert "->{1,4}" in ddl_04
+    assert "*1..4" not in ddl_04
     assert "ROW_NUMBER()" not in ddl_04
 
 

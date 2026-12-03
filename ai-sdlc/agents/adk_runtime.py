@@ -84,7 +84,7 @@ def spanner_analyze_blast_radius(api_id: str) -> str:
     callers: list[dict[str, str]] = []
     with db.snapshot() as snap:
         for svc_id, svc_name, tier, t_api, status in snap.execute_sql(
-            "GRAPH SdlcGraph MATCH TRAIL (caller:Service)-[:DEPENDS_ON|CALLS_API*1..4]->(target:Api {api_id: @api_id}) "
+            "GRAPH SdlcGraph MATCH TRAIL (caller:Service)-[:DEPENDS_ON|CALLS_API]->{1,4}(target:Api {api_id: @api_id}) "
             "RETURN DISTINCT caller.service_id, caller.service_name, caller.tier, target.api_id, target.lifecycle_status",
             params={"api_id": clean_api},
             param_types={"api_id": spanner.param_types.STRING},

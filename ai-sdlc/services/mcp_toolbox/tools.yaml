@@ -47,7 +47,7 @@ tools:
           - "^[a-z0-9][a-z0-9\\-]{2,63}$"
     statement: >-
       GRAPH SdlcGraph
-      MATCH TRAIL (caller:Service)-[:DEPENDS_ON|CALLS_API*1..4]->(target:Api {api_id: @api_id})
+      MATCH TRAIL (caller:Service)-[:DEPENDS_ON|CALLS_API]->{1,4}(target:Api {api_id: @api_id})
       RETURN DISTINCT caller.service_id, caller.service_name, caller.tier, target.api_id, target.lifecycle_status;
 
   audit_security_compliance_impact:

@@ -5,7 +5,7 @@
 
 -- Query A: Cycle-safe multi-hop API blast radius + governing requirements & ADRs
 GRAPH SdlcGraph
-MATCH TRAIL (caller:Service)-[:DEPENDS_ON|CALLS_API*1..4]->(target:Api {api_id: @api_id})
+MATCH TRAIL (caller:Service)-[:DEPENDS_ON|CALLS_API]->{1,4}(target:Api {api_id: @api_id})
 RETURN DISTINCT
   caller.service_id AS impacted_service_id,
   caller.service_name AS impacted_service_name,

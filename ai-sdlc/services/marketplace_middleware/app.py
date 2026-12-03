@@ -331,7 +331,7 @@ def _query_spanner_blast_radius(api_id: str) -> dict[str, Any]:
     db = client.instance(instance_id).database(database_id)
     gql = (
         "GRAPH SdlcGraph "
-        "MATCH TRAIL (caller:Service)-[:DEPENDS_ON|CALLS_API*1..4]->(target:Api {api_id: @api_id}) "
+        "MATCH TRAIL (caller:Service)-[:DEPENDS_ON|CALLS_API]->{1,4}(target:Api {api_id: @api_id}) "
         "RETURN DISTINCT caller.service_id, caller.service_name, caller.tier, target.api_id, target.lifecycle_status"
     )
     callers: list[dict[str, Any]] = []

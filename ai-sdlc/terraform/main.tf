@@ -233,7 +233,7 @@ resource "google_model_armor_template" "saif_4pt_guardrail" {
   filter_config {
     pi_and_jailbreak_filter_settings {
       filter_enforcement = "ENABLED"
-      confidence_level   = "LOW_AND_ABOVE"
+      confidence_level   = "MEDIUM_AND_ABOVE"
     }
     # Malicious URI filter is supported in select US/EU regions; SG relies on ADK Point-4 URL allowlist.
     dynamic "malicious_uri_filter_settings" {
