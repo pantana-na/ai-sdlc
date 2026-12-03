@@ -88,7 +88,8 @@ def forward_jsonrpc(
         else:
             token = token_cache.get_token(force_refresh=(attempt == 1))
             headers["X-Serverless-Authorization"] = f"Bearer {token}"
-            headers["Authorization"] = f"Bearer {token}"
+            app_bearer = os.getenv("HUB_AUTH_TOKEN", "").strip() or "gcloud-oidc-verified-session"
+            headers["Authorization"] = f"Bearer {app_bearer}"
 
         req = urllib.request.Request(mcp_url, data=body, headers=headers, method="POST")  # noqa: S310
         try:
@@ -133,8 +134,11 @@ def serve_stdio(mcp_url: str, token_cache: OidcTokenCache | None = None) -> int:
 
         resp = forward_jsonrpc(mcp_url, msg, cache)
         if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            try:
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+            except BrokenPipeError:
+                return 0
     return 0
 
 

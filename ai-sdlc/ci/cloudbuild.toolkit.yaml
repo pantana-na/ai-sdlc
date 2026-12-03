@@ -286,7 +286,7 @@ steps:
         echo "[Smoke 4/4] Verifying KMS-signed /v1/catalog & /v1/skills/private-ai-sdlc.zip ..."
         curl -fsS -H "X-Serverless-Authorization: Bearer $${MW_TOKEN}" -H "Authorization: Bearer smoke-test-verified-session" "$${MW_URL}/v1/catalog" | head -c 300
         echo ""
-        curl -fsS -I -H "X-Serverless-Authorization: Bearer $${MW_TOKEN}" -H "Authorization: Bearer smoke-test-verified-session" "$${MW_URL}/v1/skills/private-ai-sdlc.zip" | grep -i "x-ai-sdlc-kms-signature"
+        curl -fsS -D - -o /dev/null -H "X-Serverless-Authorization: Bearer $${MW_TOKEN}" -H "Authorization: Bearer smoke-test-verified-session" "$${MW_URL}/v1/skills/private-ai-sdlc.zip" | grep -i "x-ai-sdlc-kms-signature"
 
         echo "===================================================================="
         echo "DEPLOYMENT VERIFIED (${_ENVIRONMENT} @ ${_GCP_PROJECT} / ${_GCP_REGION})"

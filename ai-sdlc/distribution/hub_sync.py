@@ -412,8 +412,9 @@ def pull_verified_skills_from_hub(
             headers["Authorization"] = "Bearer local-proxy-session-token"
         else:
             token = _fetch_gcloud_identity_token()
+            app_bearer = os.getenv("HUB_AUTH_TOKEN", "").strip() or "gcloud-oidc-verified-session"
             headers["X-Serverless-Authorization"] = f"Bearer {token}"
-            headers["Authorization"] = f"Bearer {token}"
+            headers["Authorization"] = f"Bearer {app_bearer}"
 
     catalog_bytes, _ = getter(f"{base_url}/v1/catalog", headers)
     catalog = json.loads(catalog_bytes.decode("utf-8"))
@@ -533,9 +534,10 @@ def verify_live_connectivity(
         mcp_headers["Authorization"] = "Bearer local-proxy-session-token"
     else:
         token = _fetch_gcloud_identity_token()
+        app_bearer = os.getenv("HUB_AUTH_TOKEN", "").strip() or "gcloud-oidc-verified-session"
         health_headers["Authorization"] = f"Bearer {token}"
         mcp_headers["X-Serverless-Authorization"] = f"Bearer {token}"
-        mcp_headers["Authorization"] = f"Bearer {token}"
+        mcp_headers["Authorization"] = f"Bearer {app_bearer}"
         auth_mode = "gcloud-oidc"
 
     h_status, h_body = requester("GET", f"{base_url}/health", health_headers, None)
