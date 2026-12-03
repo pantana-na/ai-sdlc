@@ -11,10 +11,11 @@ substitutions:
   _AI_REGION: "asia-southeast1"
   _TOOLKIT_MCP_URL: "https://ai-sdlc-mcp-middleware.run.app/mcp"
   _SERVICE_NAME: "customer-app-service"
+  _ENABLE_CODEMENDER: "false"  # Set true once target GCP project is allowlisted for codemender-preview
 
 options:
   requestedVerifyOption: VERIFIED
-  logging: CLOUD_LOGGING_ONLY
+  substitutionOption: ALLOW_LOOSE
   defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET
 
 steps:
@@ -28,13 +29,43 @@ steps:
         pytest -v
 
   - id: "2-codemender-pr-sast-gate"
-    name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
+    name: "python:3.12-slim-bookworm"
     entrypoint: "bash"
     args:
       - "-ceu"
       - |
-        if command -v cm >/dev/null 2>&1; then
-          cm find . -y --bypass-warning
+        RUN_FALLBACK="false"
+        if [[ "${_ENABLE_CODEMENDER}" == "true" ]] && command -v cm >/dev/null 2>&1; then
+          set +e
+          CM_OUT="$$(cm find . -y --bypass-warning 2>&1)"
+          CM_RC=$$?
+          set -e
+          echo "$${CM_OUT}"
+          if [[ $${CM_RC} -eq 0 ]]; then
+            echo "SAST_MODE=CODEMENDER_LIVE"
+          elif echo "$${CM_OUT}" | grep -Eqi "403|permission_denied|codemender-preview"; then
+            echo "[WARN] CodeMender returned 403 (project not allowlisted for codemender-preview); switching to static SAST fallback."
+            RUN_FALLBACK="true"
+          else
+            echo "[FAIL] CodeMender SAST gate failed with exit code $${CM_RC}" >&2
+            exit $${CM_RC}
+          fi
+        else
+          RUN_FALLBACK="true"
+        fi
+
+        if [[ "$${RUN_FALLBACK}" == "true" ]]; then
+          echo "SAST_MODE=FALLBACK_STATIC"
+          if find . -maxdepth 4 -name "*.py" -not -path "./.venv/*" | grep -q .; then
+            pip install --no-cache-dir --quiet ruff==0.17.6
+            ruff check --select S --exclude ".venv,tests" .
+          fi
+          if command -v semgrep >/dev/null 2>&1; then
+            semgrep --config auto --severity ERROR --error .
+          fi
+          if command -v trivy >/dev/null 2>&1; then
+            trivy fs --severity HIGH,CRITICAL --exit-code 1 .
+          fi
         fi
 
   - id: "3-post-merge-spanner-graph-sync"

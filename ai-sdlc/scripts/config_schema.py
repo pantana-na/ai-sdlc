@@ -146,11 +146,11 @@ class ToolkitSettings(BaseModel):
     nonprod_branch: str = "main"
     prod_branch: str = "prod"
     enable_agent_autonomous_coder: bool = True
-    enable_agent_codemender: bool = True
+    enable_agent_codemender: bool = False
     enable_spanner_dual_path_write: bool = True
 
-    secret_name_scm_token: str = "ai-sdlc-scm-token"
-    secret_name_hitl_hmac: str = "ai-sdlc-hitl-signing-key"
+    secret_name_scm_token: str = "ai-sdlc-scm-token"  # noqa: S105 - Secret Manager resource ID, not a secret value
+    secret_name_hitl_hmac: str = "ai-sdlc-hitl-signing-key"  # noqa: S105 - Secret Manager resource ID, not a secret value
 
     cost_center: str = "platform-engineering"
     owner_team: str = "platform-ai-sdlc"
@@ -295,7 +295,7 @@ class ToolkitSettings(BaseModel):
             nonprod_branch=env.get("NONPROD_BRANCH", "main"),
             prod_branch=env.get("PROD_BRANCH", "prod"),
             enable_agent_autonomous_coder=_parse_bool(env.get("ENABLE_AGENT_AUTONOMOUS_CODER", "true"), True),
-            enable_agent_codemender=_parse_bool(env.get("ENABLE_AGENT_CODEMENDER", "true"), True),
+            enable_agent_codemender=_parse_bool(env.get("ENABLE_AGENT_CODEMENDER", "false"), False),
             enable_spanner_dual_path_write=_parse_bool(env.get("ENABLE_SPANNER_DUAL_PATH_WRITE", "true"), True),
             secret_name_scm_token=env.get("SECRET_NAME_SCM_TOKEN", "ai-sdlc-scm-token"),
             secret_name_hitl_hmac=env.get("SECRET_NAME_HITL_HMAC", "ai-sdlc-hitl-signing-key"),

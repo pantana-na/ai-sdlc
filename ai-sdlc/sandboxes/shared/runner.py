@@ -56,7 +56,7 @@ def execute_in_sandbox(
         raise ValueError("command must be a non-empty list of argv tokens")
     confined = resolve_confined_cwd(cwd, root=root)
     bounded_timeout = max(1, min(timeout_sec, MAX_TIMEOUT_SEC))
-    proc = subprocess.Popen(
+    proc = subprocess.Popen(  # noqa: S603 - shell=False argv list inside air-gapped gVisor sandbox with confined cwd & filtered env
         command,
         cwd=str(confined),
         env=filter_sandbox_env(),
@@ -121,7 +121,7 @@ class SandboxHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     port = int(os.getenv("PORT", "8888"))
-    server = HTTPServer(("0.0.0.0", port), SandboxHandler)
+    server = HTTPServer(("0.0.0.0", port), SandboxHandler)  # noqa: S104 - container listener inside isolated gVisor sandbox
     server.serve_forever()
 
 

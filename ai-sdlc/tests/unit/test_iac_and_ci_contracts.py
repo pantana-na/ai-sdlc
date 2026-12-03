@@ -41,10 +41,15 @@ def test_terraform_enforces_zero_allusers_zero_local_exec_and_bound_dlp_model_ar
 
 def test_cloudbuild_and_dockerfiles_enforce_slsa_l3_nonroot_and_no_curl_sh() -> None:
     cb_toolkit = (TOOLKIT_ROOT / "ci" / "cloudbuild.toolkit.yaml").read_text(encoding="utf-8")
+    cb_app = (TOOLKIT_ROOT / "ci" / "cloudbuild.app-template.yaml").read_text(encoding="utf-8")
     assert "requestedVerifyOption: VERIFIED" in cb_toolkit
     assert "infra-manager deployments apply" in cb_toolkit
     assert "validate_skills_and_plugins.py" in cb_toolkit
     assert "/health" in cb_toolkit
+    for cb in (cb_toolkit, cb_app):
+        assert "SAST_MODE=FALLBACK_STATIC" in cb
+        assert "ruff check --select S" in cb
+        assert "codemender-preview" in cb
 
     for dockerfile in TOOLKIT_ROOT.rglob("Dockerfile"):
         txt = dockerfile.read_text(encoding="utf-8")

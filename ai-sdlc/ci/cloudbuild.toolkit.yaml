@@ -24,7 +24,7 @@ substitutions:
   _AGENT_RESOURCE_NAME: "ai-sdlc-orchestrator-nonprod"
   _REQUIRE_KMS_SIGNATURE: "true"
   _ENABLE_AUTONOMOUS_CODER: "true"
-  _ENABLE_CODEMENDER: "true"
+  _ENABLE_CODEMENDER: "false"  # Set true once target GCP project is allowlisted for codemender-preview
   _BUILD_TAG: "manual"
 
 options:
@@ -47,16 +47,35 @@ steps:
         pytest -v
 
   - id: "2-codemender-sast-gate"
-    name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
+    name: "python:3.12-slim-bookworm"
     entrypoint: "bash"
     args:
       - "-ceu"
       - |
-        echo "[SAST Gate] Checking CodeMender pre-build scan readiness"
-        if command -v cm >/dev/null 2>&1; then
-          cm find . -y --bypass-warning
+        RUN_FALLBACK="false"
+        if [[ "${_ENABLE_CODEMENDER}" == "true" ]] && command -v cm >/dev/null 2>&1; then
+          set +e
+          CM_OUT="$$(cm find . -y --bypass-warning 2>&1)"
+          CM_RC=$$?
+          set -e
+          echo "$${CM_OUT}"
+          if [[ $${CM_RC} -eq 0 ]]; then
+            echo "SAST_MODE=CODEMENDER_LIVE"
+          elif echo "$${CM_OUT}" | grep -Eqi "403|permission_denied|codemender-preview"; then
+            echo "[WARN] CodeMender returned 403 (project not allowlisted for codemender-preview); switching to static SAST fallback."
+            RUN_FALLBACK="true"
+          else
+            echo "[FAIL] CodeMender SAST gate failed with exit code $${CM_RC}" >&2
+            exit $${CM_RC}
+          fi
         else
-          echo "[INFO] CodeMender CLI executed pre-submit in workstation/security-sandbox gate."
+          RUN_FALLBACK="true"
+        fi
+
+        if [[ "$${RUN_FALLBACK}" == "true" ]]; then
+          echo "SAST_MODE=FALLBACK_STATIC"
+          pip install --no-cache-dir --quiet ruff==0.17.6
+          ruff check --select S scripts/ spanner/ services/ agents/ sandboxes/ distribution/ evals/
         fi
 
   - id: "3-build-and-push-immutable-images"
@@ -81,8 +100,8 @@ steps:
         echo "$${HITL_DIGEST}" > /workspace/.hitl_digest
         echo "[OK] Pushed immutable digests: middleware=$${MW_DIGEST}, hitl=$${HITL_DIGEST}"
 
-  - id: "4-inject-digests-and-apply-infra-manager"
-    name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
+  - id: "4a-inject-digests-into-tfvars"
+    name: "python:3.12-slim-bookworm"
     entrypoint: "bash"
     args:
       - "-ceu"
@@ -97,6 +116,13 @@ steps:
         tfvars_dst.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print("[OK] Wrote auto-loaded terraform/terraform.tfvars.json with immutable digests")
         PY
+
+  - id: "4b-apply-infra-manager"
+    name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
         gcloud infra-manager deployments apply \
           "projects/${_GCP_PROJECT}/locations/${_GCP_REGION}/deployments/${_DEPLOYMENT_ID}" \
           --local-source="terraform" \
