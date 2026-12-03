@@ -137,6 +137,17 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
       --purpose="asymmetric-signing" \
       --default-algorithm="ec-sign-p256-sha256"
   fi
+  # Ensure at least one ENABLED P-256 key version exists (handles prior Terraform destroy leaving v1 DESTROY_SCHEDULED)
+  ENABLED_KMS_VER="$(gcloud kms keys versions list \
+    --project="${PROJECT_ID}" --location="${GCP_REGION}" --keyring="${KMS_KEYRING}" --key="${KMS_SIGN_KEY}" \
+    --filter="state=ENABLED" --format="value(name)" 2>/dev/null | head -n 1 || true)"
+  if [[ -z "${ENABLED_KMS_VER}" ]]; then
+    gcloud kms keys versions create \
+      --project="${PROJECT_ID}" --location="${GCP_REGION}" --keyring="${KMS_KEYRING}" --key="${KMS_SIGN_KEY}" \
+      --primary >/dev/null 2>&1 || \
+    gcloud kms keys versions create \
+      --project="${PROJECT_ID}" --location="${GCP_REGION}" --keyring="${KMS_KEYRING}" --key="${KMS_SIGN_KEY}" >/dev/null
+  fi
 
   INFRA_SA="ai-sdlc-infra-mgr@${PROJECT_ID}.iam.gserviceaccount.com"
   if ! gcloud iam service-accounts describe "${INFRA_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then

@@ -21,6 +21,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 TOOLKIT_ROOT = Path(__file__).resolve().parents[1]
 if str(TOOLKIT_ROOT) not in sys.path:
@@ -30,6 +31,30 @@ from distribution.kms_signer import compute_canonical_zip_digest, verify_zip_sig
 from scripts.validate_skills_and_plugins import package_skill_deterministic  # noqa: E402
 
 
+def _resolve_enabled_key_version(kms_client: Any, project: str, location: str, keyring: str, key_name: str, requested_version: str) -> str:
+    """Resolve the requested key version if ENABLED, else fall back to the latest ENABLED version."""
+    from google.cloud import kms
+
+    key_path = kms_client.crypto_key_path(project, location, keyring, key_name)
+    enabled_versions = [
+        v.name
+        for v in kms_client.list_crypto_key_versions(request={"parent": key_path})
+        if v.state == kms.CryptoKeyVersion.CryptoKeyVersionState.ENABLED
+    ]
+    if not enabled_versions:
+        raise RuntimeError(
+            f"No ENABLED CryptoKeyVersion found for {key_path}; "
+            "run `gcloud kms keys versions create` or `restore`/`enable` an existing version."
+        )
+    if requested_version and requested_version != "auto":
+        desired = kms_client.crypto_key_version_path(project, location, keyring, key_name, requested_version)
+        if desired in enabled_versions:
+            return desired
+    # Pick highest numeric version id among ENABLED versions
+    enabled_versions.sort(key=lambda p: int(p.rsplit("/", 1)[-1]) if p.rsplit("/", 1)[-1].isdigit() else 0)
+    return enabled_versions[-1]
+
+
 def sign_and_publish_all(
     toolkit_root: Path,
     project: str,
@@ -37,13 +62,13 @@ def sign_and_publish_all(
     keyring: str,
     key_name: str,
     bucket_name: str,
-    key_version: str = "1",
+    key_version: str = "auto",
 ) -> dict[str, object]:
     """Package, KMS-sign, verify, and upload all toolkit skills to GCS."""
     from google.cloud import kms, storage
 
     kms_client = kms.KeyManagementServiceClient()
-    version_path = kms_client.crypto_key_version_path(project, location, keyring, key_name, key_version)
+    version_path = _resolve_enabled_key_version(kms_client, project, location, keyring, key_name, key_version)
 
     pub_resp = kms_client.get_public_key(request={"name": version_path})
     pub_pem = pub_resp.pem.encode("utf-8")
@@ -103,7 +128,7 @@ def main() -> int:
     parser.add_argument("--keyring", required=True)
     parser.add_argument("--key", required=True)
     parser.add_argument("--bucket", required=True)
-    parser.add_argument("--key-version", default="1")
+    parser.add_argument("--key-version", default="auto")
     args = parser.parse_args()
 
     catalog = sign_and_publish_all(
