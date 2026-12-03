@@ -100,8 +100,12 @@ if [[ "${DRY_RUN}" == "true" ]]; then
 fi
 
 if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
-  echo "[4/5] Bootstrapping GCP project '${PROJECT_ID}' (enabling ${#REQUIRED_APIS[@]} APIs, service identities, AR repo & IAM)..."
-  gcloud services enable "${REQUIRED_APIS[@]}" --project="${PROJECT_ID}"
+  echo "[4/5] Bootstrapping GCP project '${PROJECT_ID}' (enabling ${#REQUIRED_APIS[@]} APIs in <=15 batches, service identities, AR repo & IAM)..."
+  # GCP Service Usage API enforces a maximum batch size of 20 services per enable call.
+  batch_size=15
+  for ((i=0; i<${#REQUIRED_APIS[@]}; i+=batch_size)); do
+    gcloud services enable "${REQUIRED_APIS[@]:i:batch_size}" --project="${PROJECT_ID}"
+  done
 
   for svc_id in iap.googleapis.com aiplatform.googleapis.com agentregistry.googleapis.com; do
     gcloud beta services identity create --service="${svc_id}" --project="${PROJECT_ID}" >/dev/null 2>&1 || true
