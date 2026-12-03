@@ -62,6 +62,14 @@ resource "google_service_account_iam_member" "cb_act_as_agent_runtime" {
   member             = each.value
 }
 
+# Allow Cloud Build SA to update Cloud Run middleware env vars (wiring AGENT_ENGINE_RESOURCE_NAME)
+resource "google_service_account_iam_member" "cb_act_as_middleware" {
+  count              = local.provision_cloud ? 1 : 0
+  service_account_id = google_service_account.middleware_sa[0].name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${data.google_project.current.number}-compute@developer.gserviceaccount.com"
+}
+
 # Repo-level Artifact Registry IAM for materialized Agent Platform service agents & workload SA
 resource "google_artifact_registry_repository_iam_member" "agent_platform_service_agents" {
   for_each = local.provision_cloud ? toset([
