@@ -29,6 +29,7 @@ substitutions:
 
 options:
   requestedVerifyOption: VERIFIED   # Enforces SLSA Level 3 build provenance
+  substitutionOption: ALLOW_LOOSE
   logging: CLOUD_LOGGING_ONLY
   defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET
 
@@ -161,6 +162,8 @@ steps:
         echo ""
         echo "===================================================================="
         echo "DEPLOYMENT VERIFIED (${_ENVIRONMENT} @ ${_GCP_PROJECT} / ${_GCP_REGION})"
+        echo "Profile: ${_TOOLKIT_PROFILE} | AI Region: ${_AI_REGION} | Models: ${_MODEL_LOCATION}"
+        echo "Agent Runtime: ${_AGENT_RESOURCE_NAME} (CodeMender=${_ENABLE_CODEMENDER}, Coder=${_ENABLE_AUTONOMOUS_CODER}, KMS=${_REQUIRE_KMS_SIGNATURE}, SkillsLoc=${_REGISTRY_SKILLS_LOCATION})"
         echo "Unified MCP Facade URL: $${MW_URL}/mcp"
         echo "HITL Policy Gate URL:   $${HITL_URL}"
         echo "Wire your IDE:"
