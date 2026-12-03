@@ -123,9 +123,11 @@ steps:
     args:
       - "-ceu"
       - |
+        GCS_TF_SRC="gs://${_GCP_PROJECT}_infra_manager_staging/${_DEPLOYMENT_ID}/${_BUILD_TAG}/"
+        gcloud storage cp -r terraform/* "$${GCS_TF_SRC}"
         gcloud infra-manager deployments apply \
           "projects/${_GCP_PROJECT}/locations/${_GCP_REGION}/deployments/${_DEPLOYMENT_ID}" \
-          --local-source="terraform" \
+          --gcs-source="$${GCS_TF_SRC}" \
           --service-account="projects/${_GCP_PROJECT}/serviceAccounts/ai-sdlc-infra-mgr@${_GCP_PROJECT}.iam.gserviceaccount.com"
 
   - id: "5-spanner-ddl-and-secrets"
