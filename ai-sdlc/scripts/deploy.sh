@@ -150,6 +150,7 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
     roles/config.admin \
     roles/artifactregistry.writer \
     roles/spanner.databaseAdmin \
+    roles/spanner.databaseUser \
     roles/secretmanager.secretVersionAdder \
     roles/run.viewer \
     roles/run.invoker \

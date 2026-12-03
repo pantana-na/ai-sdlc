@@ -9,6 +9,11 @@ locals {
   enable_alb_waf  = local.provision_cloud && (var.toolkit_profile == "sovereign" || var.enable_tier1_alb_cloud_armor)
   enable_cmek_eff = local.provision_cloud && (var.toolkit_profile == "sovereign" || var.enable_cmek)
   personas        = local.provision_cloud ? toset(["impact-analyst", "sdd-curator", "security-auditor"]) : toset([])
+  persona_short_ids = {
+    "impact-analyst"   = "analyst"
+    "sdd-curator"      = "curator"
+    "security-auditor" = "auditor"
+  }
 }
 
 data "google_project" "current" {}
@@ -41,15 +46,16 @@ resource "google_service_account" "agent_runtime_sa" {
 
 resource "google_service_account" "mcp_persona_sa" {
   for_each     = local.personas
-  account_id   = "ai-sdlc-mcp-${each.key}-${var.environment}"
+  account_id   = "ai-sdlc-p-${local.persona_short_ids[each.key]}-${var.environment}"
   display_name = "AI-SDLC MCP Toolbox ${each.key} (${var.environment})"
 }
 
-# Repo-level Artifact Registry IAM for materialized Agent Platform service agents
+# Repo-level Artifact Registry IAM for materialized Agent Platform service agents & workload SA
 resource "google_artifact_registry_repository_iam_member" "agent_platform_service_agents" {
   for_each = local.provision_cloud ? toset([
     "serviceAccount:service-${data.google_project.current.number}@gcp-sa-aiplatform-re.iam.gserviceaccount.com",
     "serviceAccount:service-${data.google_project.current.number}@gcp-sa-aiplatform.iam.gserviceaccount.com",
+    "serviceAccount:${google_service_account.agent_runtime_sa[0].email}",
   ]) : toset([])
   project    = var.project_id
   location   = var.gcp_region
@@ -171,11 +177,12 @@ resource "google_model_armor_template" "saif_4pt_guardrail" {
 
 # 7. Cloud Run Unified MCP Middleware (Pattern 1B Direct IAP Default / Pattern 1A Toggle)
 resource "google_cloud_run_v2_service" "unified_mcp_middleware" {
-  count    = local.provision_cloud ? 1 : 0
-  name     = var.middleware_service_name
-  location = var.gcp_region
-  labels   = var.labels
-  ingress  = local.enable_alb_waf ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_ALL"
+  count               = local.provision_cloud ? 1 : 0
+  name                = var.middleware_service_name
+  location            = var.gcp_region
+  labels              = var.labels
+  deletion_protection = var.environment == "prod"
+  ingress             = local.enable_alb_waf ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_ALL"
 
   template {
     service_account = google_service_account.middleware_sa[0].email
@@ -212,11 +219,12 @@ resource "google_cloud_run_v2_service" "unified_mcp_middleware" {
 
 # 8. Cloud Run Externalized HITL Policy Gate
 resource "google_cloud_run_v2_service" "hitl_policy_gate" {
-  count    = local.provision_cloud ? 1 : 0
-  name     = var.hitl_service_name
-  location = var.gcp_region
-  labels   = var.labels
-  ingress  = local.enable_alb_waf ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_ALL"
+  count               = local.provision_cloud ? 1 : 0
+  name                = var.hitl_service_name
+  location            = var.gcp_region
+  labels              = var.labels
+  deletion_protection = var.environment == "prod"
+  ingress             = local.enable_alb_waf ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_ALL"
 
   template {
     service_account = google_service_account.hitl_sa[0].email

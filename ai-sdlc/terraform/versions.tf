@@ -2,16 +2,16 @@
 # Uses GA `hashicorp/google >= 7.39.0` for Agent Registry v1, Cloud Run v2 IAP, Spanner Enterprise,
 # Model Armor + Cloud DLP sdpSettings, and Vertex AI Reasoning Engine.
 terraform {
-  required_version = ">= 1.6.0"
+  required_version = ">= 1.5.0"
 
   required_providers {
     google = {
       source  = "hashicorp/google"
-      version = ">= 7.39.0"
+      version = ">= 6.20.0"
     }
     google-beta = {
       source  = "hashicorp/google-beta"
-      version = ">= 7.39.0"
+      version = ">= 6.20.0"
     }
   }
 }

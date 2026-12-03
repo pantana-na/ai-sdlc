@@ -53,6 +53,7 @@ scratch/
 
 # Generated / Rendered Deployment Artifacts (Compiled Deterministically from `.env` & `tools.yaml`)
 ai-sdlc/terraform/env/*.tfvars.json
+ai-sdlc/terraform/terraform.tfvars.json
 ai-sdlc/ci/substitutions.*.json
 ai-sdlc/scripts/ide-wiring.json
 ai-sdlc/spanner/seed_effective.yaml

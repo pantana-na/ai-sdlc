@@ -223,11 +223,180 @@ def build_sync_payload(
     )
 
 
+def apply_payload_to_spanner(
+    payload: SyncPayload,
+    project: str,
+    instance_id: str,
+    database_id: str,
+) -> dict[str, int]:
+    """Idempotently upsert SyncPayload tables into live Cloud Spanner."""
+    from google.cloud import spanner  # Imported lazily so offline tests require zero GCP SDK
+
+    client = spanner.Client(project=project)
+    database = client.instance(instance_id).database(database_id)
+    counts: dict[str, int] = {}
+
+    with database.batch() as batch:
+        if payload.requirements:
+            batch.insert_or_update(
+                table="Requirements",
+                columns=(
+                    "req_id",
+                    "framework",
+                    "policy_source",
+                    "title",
+                    "severity",
+                    "description",
+                    "content_sha256",
+                    "updated_at",
+                ),
+                values=[
+                    (
+                        r["req_id"],
+                        r["framework"],
+                        r["policy_source"],
+                        r["title"],
+                        r["severity"],
+                        r["description"],
+                        r["content_sha256"],
+                        spanner.COMMIT_TIMESTAMP,
+                    )
+                    for r in payload.requirements
+                ],
+            )
+            counts["Requirements"] = len(payload.requirements)
+
+        if payload.owners:
+            batch.insert_or_update(
+                table="Owners",
+                columns=(
+                    "owner_id",
+                    "team_name",
+                    "org_unit",
+                    "slack_channel",
+                    "email",
+                    "oncall_pager",
+                    "clearance_tier",
+                    "escalation_lead",
+                    "updated_at",
+                ),
+                values=[
+                    (
+                        o["owner_id"],
+                        o["team_name"],
+                        o.get("org_unit", ""),
+                        o.get("slack_channel", ""),
+                        o.get("email", ""),
+                        o.get("oncall_pager", ""),
+                        o.get("clearance_tier", "STANDARD"),
+                        o.get("escalation_lead", ""),
+                        spanner.COMMIT_TIMESTAMP,
+                    )
+                    for o in payload.owners
+                ],
+            )
+            counts["Owners"] = len(payload.owners)
+
+        if payload.services:
+            batch.insert_or_update(
+                table="Services",
+                columns=(
+                    "service_id",
+                    "service_name",
+                    "tier",
+                    "criticality",
+                    "owner_id",
+                    "sla_target_pct",
+                    "domain",
+                    "lifecycle_status",
+                    "description",
+                    "updated_at",
+                ),
+                values=[
+                    (
+                        s["service_id"],
+                        s["service_name"],
+                        s.get("tier", "TIER_2"),
+                        s.get("criticality", "MEDIUM"),
+                        s["owner_id"],
+                        float(s.get("sla_target_pct", 99.9)),
+                        s.get("domain", ""),
+                        s.get("lifecycle_status", "ACTIVE"),
+                        s.get("description", ""),
+                        spanner.COMMIT_TIMESTAMP,
+                    )
+                    for s in payload.services
+                ],
+            )
+            counts["Services"] = len(payload.services)
+
+        if payload.specs:
+            batch.insert_or_update(
+                table="Specs",
+                columns=(
+                    "spec_id",
+                    "spec_kind",
+                    "workload_type",
+                    "title",
+                    "lifecycle_status",
+                    "source_path",
+                    "content_sha256",
+                    "updated_at",
+                ),
+                values=[
+                    (
+                        sp["spec_id"],
+                        sp["spec_kind"],
+                        sp["workload_type"],
+                        sp["title"],
+                        sp["lifecycle_status"],
+                        sp["source_path"],
+                        sp["content_sha256"],
+                        spanner.COMMIT_TIMESTAMP,
+                    )
+                    for sp in payload.specs
+                ],
+            )
+            counts["Specs"] = len(payload.specs)
+
+        if payload.chunks:
+            batch.insert_or_update(
+                table="DocumentChunks",
+                columns=(
+                    "chunk_id",
+                    "source_path",
+                    "doc_kind",
+                    "section_heading",
+                    "chunk_text",
+                    "content_sha256",
+                    "updated_at",
+                ),
+                values=[
+                    (
+                        c["chunk_id"],
+                        c["source_path"],
+                        c["doc_kind"],
+                        c["section_heading"],
+                        c["chunk_text"],
+                        c["content_sha256"],
+                        spanner.COMMIT_TIMESTAMP,
+                    )
+                    for c in payload.chunks
+                ],
+            )
+            counts["DocumentChunks"] = len(payload.chunks)
+
+    return counts
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build & validate idempotent Spanner sync payload.")
+    parser = argparse.ArgumentParser(description="Build & apply idempotent Spanner sync payload.")
     parser.add_argument("--seed-dir", default="config/customer_seed")
     parser.add_argument("--specs-dir", default="specs")
     parser.add_argument("--env", default="nonprod", choices=["nonprod", "prod"])
+    parser.add_argument("--project", default="")
+    parser.add_argument("--instance", default="")
+    parser.add_argument("--database", default="")
     parser.add_argument("--seed-demo", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -244,6 +413,9 @@ def main() -> int:
         f"specs={len(payload.specs)}, chunks={len(payload.chunks)}, "
         f"digest={payload.content_digest()[:12]})"
     )
+    if not args.dry_run and args.project and args.instance and args.database:
+        counts = apply_payload_to_spanner(payload, args.project, args.instance, args.database)
+        print(f"[OK] Upserted live Spanner tables ({args.project}/{args.instance}/{args.database}): {counts}")
     return 0
 
 

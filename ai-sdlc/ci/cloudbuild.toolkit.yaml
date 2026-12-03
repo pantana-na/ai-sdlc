@@ -11,6 +11,8 @@ substitutions:
   _GCP_PROJECT: "my-company-ai-sdlc-nonprod"
   _GCP_REGION: "asia-southeast1"
   _AI_REGION: "asia-southeast1"
+  _MODEL_LOCATION: "global"
+  _REGISTRY_SKILLS_LOCATION: "global"
   _TOOLKIT_PROFILE: "standard"
   _ARTIFACT_REGISTRY_REPO: "ai-sdlc-toolkit"
   _DEPLOYMENT_ID: "ai-sdlc-toolkit-nonprod"
@@ -20,6 +22,9 @@ substitutions:
   _MIDDLEWARE_SERVICE: "ai-sdlc-mcp-middleware-nonprod"
   _HITL_SERVICE: "ai-sdlc-hitl-gate-nonprod"
   _AGENT_RESOURCE_NAME: "ai-sdlc-orchestrator-nonprod"
+  _REQUIRE_KMS_SIGNATURE: "true"
+  _ENABLE_AUTONOMOUS_CODER: "true"
+  _ENABLE_CODEMENDER: "true"
   _BUILD_TAG: "manual"
 
 options:
@@ -61,20 +66,20 @@ steps:
       - "-ceu"
       - |
         REPO="${_GCP_REGION}-docker.pkg.dev/${_GCP_PROJECT}/${_ARTIFACT_REGISTRY_REPO}"
-        TAG="${_ENVIRONMENT}-${SHORT_SHA:-${_BUILD_TAG}}"
-        docker build -f services/marketplace_middleware/Dockerfile -t "${REPO}/middleware:${TAG}" .
-        docker build -f services/hitl_policy_gate/Dockerfile -t "${REPO}/hitl-gate:${TAG}" .
-        docker build -f sandboxes/coding-sandbox/Dockerfile -t "${REPO}/coding-sandbox:${TAG}" .
-        docker build -f sandboxes/security-sandbox/Dockerfile -t "${REPO}/security-sandbox:${TAG}" .
-        docker push "${REPO}/middleware:${TAG}"
-        docker push "${REPO}/hitl-gate:${TAG}"
-        docker push "${REPO}/coding-sandbox:${TAG}"
-        docker push "${REPO}/security-sandbox:${TAG}"
-        MW_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO}/middleware:${TAG}")"
-        HITL_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${REPO}/hitl-gate:${TAG}")"
-        echo "${MW_DIGEST}" > /workspace/.mw_digest
-        echo "${HITL_DIGEST}" > /workspace/.hitl_digest
-        echo "[OK] Pushed immutable digests: middleware=${MW_DIGEST}, hitl=${HITL_DIGEST}"
+        TAG="${_ENVIRONMENT}-${_BUILD_TAG}"
+        docker build -f services/marketplace_middleware/Dockerfile -t "$${REPO}/middleware:$${TAG}" .
+        docker build -f services/hitl_policy_gate/Dockerfile -t "$${REPO}/hitl-gate:$${TAG}" .
+        docker build -f sandboxes/coding-sandbox/Dockerfile -t "$${REPO}/coding-sandbox:$${TAG}" .
+        docker build -f sandboxes/security-sandbox/Dockerfile -t "$${REPO}/security-sandbox:$${TAG}" .
+        docker push "$${REPO}/middleware:$${TAG}"
+        docker push "$${REPO}/hitl-gate:$${TAG}"
+        docker push "$${REPO}/coding-sandbox:$${TAG}"
+        docker push "$${REPO}/security-sandbox:$${TAG}"
+        MW_DIGEST="$$(docker inspect --format='{{index .RepoDigests 0}}' "$${REPO}/middleware:$${TAG}")"
+        HITL_DIGEST="$$(docker inspect --format='{{index .RepoDigests 0}}' "$${REPO}/hitl-gate:$${TAG}")"
+        echo "$${MW_DIGEST}" > /workspace/.mw_digest
+        echo "$${HITL_DIGEST}" > /workspace/.hitl_digest
+        echo "[OK] Pushed immutable digests: middleware=$${MW_DIGEST}, hitl=$${HITL_DIGEST}"
 
   - id: "4-inject-digests-and-apply-infra-manager"
     name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
@@ -84,20 +89,20 @@ steps:
       - |
         python3 - <<'PY'
         import json, pathlib
-        tfvars_path = pathlib.Path("terraform/env/${_ENVIRONMENT}.tfvars.json")
-        data = json.loads(tfvars_path.read_text(encoding="utf-8"))
+        tfvars_src = pathlib.Path("terraform/env/${_ENVIRONMENT}.tfvars.json")
+        tfvars_dst = pathlib.Path("terraform/terraform.tfvars.json")
+        data = json.loads(tfvars_src.read_text(encoding="utf-8"))
         data["middleware_image_digest"] = pathlib.Path("/workspace/.mw_digest").read_text(encoding="utf-8").strip()
         data["hitl_image_digest"] = pathlib.Path("/workspace/.hitl_digest").read_text(encoding="utf-8").strip()
-        tfvars_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        print("[OK] Updated tfvars with immutable digests")
+        tfvars_dst.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print("[OK] Wrote auto-loaded terraform/terraform.tfvars.json with immutable digests")
         PY
         gcloud infra-manager deployments apply \
           "projects/${_GCP_PROJECT}/locations/${_GCP_REGION}/deployments/${_DEPLOYMENT_ID}" \
           --local-source="terraform" \
-          --input-values-file="terraform/env/${_ENVIRONMENT}.tfvars.json" \
           --service-account="projects/${_GCP_PROJECT}/serviceAccounts/ai-sdlc-infra-mgr@${_GCP_PROJECT}.iam.gserviceaccount.com"
 
-  - id: "5-spanner-ddl-secrets-and-sync"
+  - id: "5-spanner-ddl-and-secrets"
     name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
     entrypoint: "bash"
     args:
@@ -105,26 +110,38 @@ steps:
       - |
         echo "[Spanner DDL] Applying industry-agnostic SdlcGraph DDL idempotently..."
         for ddl in spanner/ddl/01_sdlc_graph.sql spanner/ddl/02_indexes_and_fts.sql spanner/ddl/03_fgac_roles_views.sql; do
-          echo "  -> Applying ${ddl}"
+          echo "  -> Applying $${ddl}"
           gcloud spanner databases ddl update "${_SPANNER_DATABASE}" \
             --project="${_GCP_PROJECT}" \
             --instance="${_SPANNER_INSTANCE}" \
-            --ddl-file="${ddl}" || echo "  [INFO] ${ddl} already applied or partially exists"
+            --ddl-file="$${ddl}" || echo "  [INFO] $${ddl} already applied or partially exists"
         done
 
         echo "[Secrets] Uploading per-persona sliced MCP Toolbox YAMLs..."
         for persona in impact-analyst sdd-curator security-auditor; do
-          gcloud secrets versions add "ai-sdlc-tools-${persona}-${_ENVIRONMENT}" \
+          gcloud secrets versions add "ai-sdlc-tools-$${persona}-${_ENVIRONMENT}" \
             --project="${_GCP_PROJECT}" \
-            --data-file="services/mcp_toolbox/personas/tools.${persona}.yaml"
+            --data-file="services/mcp_toolbox/personas/tools.$${persona}.yaml"
         done
 
-        python3 -m pip install --quiet pyyaml pydantic || true
+  - id: "5b-spanner-governing-knowledge-sync"
+    name: "python:3.12-slim-bookworm"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        pip install --no-cache-dir --quiet pyyaml pydantic google-cloud-spanner
         DEMO_FLAG=""
         if [[ "${_ENVIRONMENT}" == "nonprod" && "${_SPANNER_SEED_DEMO}" == "true" ]]; then
           DEMO_FLAG="--seed-demo"
         fi
-        python3 spanner/sync/spanner_sync.py --seed-dir config/customer_seed --env "${_ENVIRONMENT}" ${DEMO_FLAG}
+        python3 spanner/sync/spanner_sync.py \
+          --seed-dir config/customer_seed \
+          --env "${_ENVIRONMENT}" \
+          --project "${_GCP_PROJECT}" \
+          --instance "${_SPANNER_INSTANCE}" \
+          --database "${_SPANNER_DATABASE}" \
+          $${DEMO_FLAG}
 
   - id: "6-smoke-verify-cloud-run-and-print-ide-wiring"
     name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
@@ -132,20 +149,20 @@ steps:
     args:
       - "-ceu"
       - |
-        MW_URL="$(gcloud run services describe "${_MIDDLEWARE_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"
-        HITL_URL="$(gcloud run services describe "${_HITL_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"
-        echo "[Smoke Test] Verifying Middleware ${MW_URL}/health ..."
-        MW_TOKEN="$(gcloud auth print-identity-token --audiences="${MW_URL}")"
-        curl -fsS -H "Authorization: Bearer ${MW_TOKEN}" "${MW_URL}/health"
+        MW_URL="$$(gcloud run services describe "${_MIDDLEWARE_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"
+        HITL_URL="$$(gcloud run services describe "${_HITL_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"
+        echo "[Smoke Test] Verifying Middleware $${MW_URL}/health ..."
+        MW_TOKEN="$$(gcloud auth print-identity-token --audiences="$${MW_URL}")"
+        curl -fsS -H "Authorization: Bearer $${MW_TOKEN}" "$${MW_URL}/health"
         echo ""
-        echo "[Smoke Test] Verifying HITL Gate ${HITL_URL}/health ..."
-        HITL_TOKEN="$(gcloud auth print-identity-token --audiences="${HITL_URL}")"
-        curl -fsS -H "Authorization: Bearer ${HITL_TOKEN}" "${HITL_URL}/health"
+        echo "[Smoke Test] Verifying HITL Gate $${HITL_URL}/health ..."
+        HITL_TOKEN="$$(gcloud auth print-identity-token --audiences="$${HITL_URL}")"
+        curl -fsS -H "Authorization: Bearer $${HITL_TOKEN}" "$${HITL_URL}/health"
         echo ""
         echo "===================================================================="
         echo "DEPLOYMENT VERIFIED (${_ENVIRONMENT} @ ${_GCP_PROJECT} / ${_GCP_REGION})"
-        echo "Unified MCP Facade URL: ${MW_URL}/mcp"
-        echo "HITL Policy Gate URL:   ${HITL_URL}"
+        echo "Unified MCP Facade URL: $${MW_URL}/mcp"
+        echo "HITL Policy Gate URL:   $${HITL_URL}"
         echo "Wire your IDE:"
-        echo "  ./scripts/wire-ide.sh --ide all --target-dir /path/to/repo --mcp-url ${MW_URL}/mcp"
+        echo "  ./scripts/wire-ide.sh --ide all --target-dir /path/to/repo --mcp-url $${MW_URL}/mcp"
         echo "===================================================================="
