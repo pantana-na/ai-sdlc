@@ -16,9 +16,9 @@ The **Enterprise AI-SDLC Toolkit** (packaged under **[`./ai-sdlc/`](./ai-sdlc/)*
   3. **Security & CodeMender Agent** *(`security-sandbox` `cm find/verify/fix` + Spanner findings, `gemini-4-neon`)* — SAIF 15-Risk audit & HITL patch gating.
   4. **Autonomous Coding Agent (`agy_harness`)** *(`coding-sandbox` + parallel `pytest`/`hypothesis`/`ruff` + separate `gemini-4-neon` reviewer, PR-only output)*.
 - **Zero-Trust Cloud Run Plane (`cloud_run` — Zero `allUsers`):**
-  - **Unified MCP Gateway & KMS-Signed Marketplace Middleware (`/mcp`):** Exposes all 8 MCP tools (`inputSchema` + MCP 2025-03-26 `content` payloads) connected live to Spanner, `agent_runtime`, and the HITL Gate, plus `GET /v1/catalog`, `GET /v1/skills/{name}.zip` (`X-AI-SDLC-KMS-Signature`), and `GET /v1/kms/public-key`.
-  - **3 Isolated Per-Persona Cloud Run MCP Toolbox Services:** `impact-analyst`, `sdd-curator`, and `security-auditor`, each running with its own least-privilege Service Account and per-secret YAML.
-  - **Externalized HITL Policy Gate:** Mounts its HMAC-SHA256 signing key from Secret Manager (`HITL_HMAC_SECRET`), persists approvals & idempotency records in Cloud Spanner `AuditEvents`, and exposes `/v1/hitl/{approve,verify,status}`.
+  - **Unified MCP Gateway & KMS-Signed Marketplace Middleware (`/mcp`):** Exposes all **9 MCP tools** (`search_catalog`, `load_verified_skill`, `query_governing_policies`, `analyze_blast_radius`, `propose_adr_or_spec_sync`, `run_codemender_audit`, `run_autonomous_pr_task`, `open_phase_gate`, `get_hitl_approval_status` — `approve` is **never** exposed via MCP) connected live to the 3 per-persona MCP Toolboxes, `agent_runtime`, and the HITL Gate, plus `POST /v1/specs/sync` (Zero-Spanner-IAM multi-repo spec sync with Model Armor/DLP screening, content-hash-cached 768-dim embeddings & orphan chunk pruning), `GET /v1/catalog`, `GET /v1/skills/{name}.zip` (`X-AI-SDLC-KMS-Signature`), and `GET /v1/kms/public-key`.
+  - **3 Isolated Per-Persona Cloud Run MCP Toolbox Services:** `impact-analyst`, `sdd-curator`, and `security-auditor`, actively routed over MCP JSON-RPC (`/mcp` + OIDC) with per-persona least-privilege Service Accounts and per-secret YAMLs.
+  - **Externalized HITL Policy Gate (Inter-Phase Gates + One-Click Approval UI):** Mounts its HMAC-SHA256 signing key from Secret Manager (`HITL_HMAC_SECRET`), persists proposals, approvals & idempotency records in Cloud Spanner `AuditEvents`, enforces tamper-evident `payload_sha256` across all 4 inter-phase transitions (`GATE_1_INCEPTION`, `GATE_2A_PRE_CODE`, `GATE_2_OPERATION`, `GATE_3_PROD_DEPLOY`) with profile-aware strictness (`lite` local fallback / `standard` audited / `sovereign`+`prod` four-eyes control), and exposes `/v1/hitl/{propose,approve,verify,status}` + one-click HTML Approval UI (`GET/POST /ui/approve/{proposal_id}`) + `./scripts/hitl-approve.sh`.
 - **4-Point SAIF 2.0 Defense-in-Depth:** Live Google Cloud Model Armor (`sanitizeUserPrompt` / `sanitizeModelResponse`) + bound Cloud DLP (`sdpSettings`) across `before_agent`, `before_model`, `after_tool` (Indirect PIJ), and `after_model` (URL allowlist), plus **Dual-Mode CI SAST** (`cm find` when allowlisted, or explicit `SAST_MODE=FALLBACK_STATIC` via Ruff Bandit `--select S` + optional `semgrep`/`trivy`), **SLSA Level 3** provenance via Container Analysis, and **Cloud KMS ECDSA P-256** skill signing.
 - **1-Command 4-IDE Wiring (`wire-ide.sh` / `hub_sync.py`):** Atomically wires **Google Antigravity**, **Claude Code**, **VS Code / GitHub Copilot**, and **OpenAI Codex** with auto-registered fail-closed `PreToolUse` hooks, non-destructive `AGENTS.md` managed blocks, and a zero-dependency Stdio-to-HTTP OIDC bridge (`mcp_oidc_bridge.py`).
 
@@ -105,6 +105,7 @@ All platform configuration is centralized in **one unified `.env` file** (`Share
 | `MODEL_CODING_TOOL` / `THINKING_LEVEL_CODING` | `gemini-4-hydrogen` / `MEDIUM` | SDD Curator & inner `agy` coding harness |
 | `MODEL_EVAL_JUDGE` / `THINKING_LEVEL_EVAL` | `gemini-4-hydrogen` / `LOW` | Split single/multi-turn eval judge (`evals/run_eval.py`) |
 | `MODEL_REGIONAL_FALLBACK` | `gemini-4-argon` | Auto-selected if `MODEL_LOCATION != global` |
+| `MODEL_EMBEDDING` | `gemini-embedding-001` | **Active Live:** Computes content-hash-cached 768-dim vectors in `spanner_sync.py` & `POST /v1/specs/sync` (skips unchanged chunks) |
 | `AGENT_MAX_STEPS` / `AGENT_MAX_FIX_ROUNDS` | `25` / `3` | Hard SAIF `DMS` loop bounds (`RunConfig.max_llm_calls` + fix rounds) |
 | `SANDBOX_EXEC_TIMEOUT_SEC` | `300` | gVisor process-group execution timeout (seconds) |
 
@@ -118,7 +119,7 @@ All platform configuration is centralized in **one unified `.env` file** (`Share
 | `SPANNER_EDITION` | `ENTERPRISE` | `ENTERPRISE` \| `ENTERPRISE_PLUS` |
 | `CLOUD_RUN_CPU` / `CLOUD_RUN_MEMORY` / `MIDDLEWARE_CACHE_TTL_SEC` | `1` / `1Gi` / `60` | Cloud Run container limits & single-flight catalog cache TTL |
 | `ENABLE_AGENT_AUTONOMOUS_CODER` | `true` | Enables Agent 4 (`autonomous_coder` / `coding-sandbox`) |
-| `ENABLE_AGENT_CODEMENDER` | `false` | Keep `false` until GCP project is allowlisted for `codemender-preview` (CI automatically runs `SAST_MODE=FALLBACK_STATIC` via Ruff Bandit `--select S`) |
+| `ENABLE_AGENT_CODEMENDER` | `false` | Toggles live `cm find/verify/fix` CLI (`security_codemender` stays active in Read-Only Audit / `SAST_MODE=FALLBACK_STATIC` mode when `false`) |
 | `ENABLE_SPANNER_DUAL_PATH_WRITE` | `true` | `true` = Cloud Build + Agent 2 HITL `PROPOSED` writes; `false` = Cloud Build only |
 | `SECRET_NAME_HITL_HMAC` | `ai-sdlc-hitl-signing-key` | Secret Manager base ID for HITL HMAC signing key (`<name>-<env>`, never raw secret values) |
 | `COST_CENTER` / `OWNER_TEAM` | `platform-engineering` / `platform-ai-sdlc` | FinOps resource labels across Cloud Run, Spanner, GCS & Model Armor |
@@ -131,7 +132,6 @@ These parameters are validated by `config_schema.py` and rendered into downstrea
 | :--- | :--- | :--- |
 | `ENABLE_VPC_SC` | `false` | **[Pending / Org-Managed]** Auto-forced `true` in `sovereign`; VPC-SC perimeters require Org-level Access Context Manager IAM outside project Terraform. |
 | `ENABLE_SANDBOX_ZERO_EGRESS` / `ENABLE_GKE_SANDBOX_ESCAPE_HATCH` | `false` / `false` | **[Pending]** Sovereign allowlist-only Cloud NAT & ADR-04 GKE Autopilot escape-hatch Terraform modules. |
-| `MODEL_EMBEDDING` | `gemini-embedding-001` | **[Pending]** 768-dim embedding population in `spanner_sync.py` (Spanner `ScaNN` vector index already created). |
 | `SPANNER_SSD_TO_HDD_SPILL_DAYS` / `SPANNER_AUDIT_TTL_DAYS` | `30` / `90` | **[Pending]** Currently static (`30d` / `90 DAY`) in `spanner/ddl/01_sdlc_graph.sql`. |
 | `MONTHLY_BUDGET_USD` | `2000` | **[Pending / Org-Managed]** Requires Org Billing Account ID to provision `google_billing_budget`. |
 | `NONPROD_PROVISIONED_THROUGHPUT_GSUS` / `PROD_PROVISIONED_THROUGHPUT_GSUS` | `0` / `0` | **[Pending]** `0` = PayGo; Vertex AI Provisioned Throughput reservation resource pending. |
@@ -183,7 +183,7 @@ git clone https://github.com/pantana-na/ai-sdlc.git
 cd ai-sdlc/ai-sdlc
 
 # 3. Wire all 4 IDEs globally ONCE (--scope user) using the zero-proxy OIDC bridge
-#    and immediately verify live auth + /health + all 8 MCP tools:
+#    and immediately verify live auth + /health + all 9 MCP tools:
 ./scripts/wire-ide.sh \
   --scope user \
   --ide all \
@@ -199,11 +199,29 @@ git pull && ./scripts/wire-ide.sh --scope user --ide all --mcp-url "https://<YOU
 
 ---
 
-## 6. Local Verification & Testing
+## 6. Multi-Repo `specs/` 2-Speed Sync & Externalized HITL Phase Gates
+
+### A. Structured `specs/` Frontmatter & 2-Speed Sync (Zero Spanner IAM in App Repos)
+- **Git is the Single Source of Truth:** Running `validate_sdlc_gate.py --init` scaffolds slim `specs/{discovery,baseline,features,plan}/` folders (templates stay inside the `ai-sdlc` skill bundle, never duplicated into app repos). Every spec file starts with standardized YAML frontmatter (`spec_id`, `repo`, `spec_kind`, `workload_type`, `lifecycle_status`, `owner_id`, `services`, `apis`, `requirements`) so multi-repo keys namespace cleanly as `<repo>::<spec_id>`.
+- **Speed 1 — Post-Merge Authoritative Sync (`POST /v1/specs/sync`):** App CI ([`ai-sdlc/ci/cloudbuild.app-template.yaml`](./ai-sdlc/ci/cloudbuild.app-template.yaml)) or [`ai-sdlc/scripts/sync-specs.sh`](./ai-sdlc/scripts/sync-specs.sh) posts merged `specs/` to Unified MCP Middleware via OIDC (app repos need only `roles/run.invoker`, **zero Cloud Spanner IAM**). Middleware runs Model Armor/DLP screening, populates `Specs`, `SpecDefinesService`, `ChunkEntityMentions`, content-hash-cached 768-dim `gemini-embedding-001` embeddings, and atomically prunes orphaned chunks.
+- **Speed 2 — Pre-Merge Draft Sync (`propose_adr_or_spec_sync`):** During Phase 2, IDE agents write `PROPOSED` ADRs/Specs + `HITL_PROPOSAL` audit records without mutating `ACTIVE` graph nodes.
+
+### B. Externalized HITL Inter-Phase Gates & Anti-Self-Approval (`SAIF RAC`)
+- **Inside a phase** *(requirements Q&A, brownfield triage, Rule 13 RCA)*: fast local IDE `ask_question`.
+- **Across every inter-phase boundary** (`GATE_1_INCEPTION`, `GATE_2A_PRE_CODE`, `GATE_2_OPERATION`, `GATE_3_PROD_DEPLOY`):
+  1. Compute deterministic artifact SHA-256: `python3 _agents/skills/ai_sdlc/scripts/validate_sdlc_gate.py --compute-gate-hash <GATE_STAGE>`
+  2. Open tamper-evident gate via MCP `open_phase_gate` (persists `PROPOSED_AWAITING_HITL` in Spanner and returns the Approval UI link + CLI command).
+  3. Human approves outside LLM context via `GET/POST /ui/approve/{proposal_id}` or `./scripts/hitl-approve.sh <proposal_id>` (auto-installed by `wire-ide.sh`; `policy_guard.py` strictly blocks the IDE agent from running `hitl-approve.sh`, `/v1/hitl/approve`, or `/ui/approve/`).
+  4. Verify tamper-evident sign-off in IDE or Cloud Build: `validate_sdlc_gate.py --verify-hitl-gate <GATE_STAGE> --proposal-id <ID>` (any post-approval spec edit triggers `TAMPERED_REAPPROVAL_REQUIRED`).
+  5. **Profile-Aware Strictness:** `lite` uses local `ask_question` (`LOCAL_FALLBACK_DEGRADED`); `standard` (`nonprod`) audits developer sign-off in Spanner; `sovereign` / `prod` enforces **four-eyes control** (`approver_email != proposer_email`, HTTP `403`).
+
+---
+
+## 7. Local Verification & Testing
 ```bash
 cd ai-sdlc
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/pytest -v                                                                  # 51 Unit + Hypothesis PBT tests
+.venv/bin/pytest -v                                                                  # 61 Unit + Hypothesis PBT tests
 .venv/bin/ruff check scripts/ spanner/ services/ agents/ sandboxes/ distribution/ evals/ tests/  # Lint + Bandit S-rules
 ./scripts/verify_zero_residual.sh --env nonprod --dry-run                            # Zero-residual teardown audit
 ```

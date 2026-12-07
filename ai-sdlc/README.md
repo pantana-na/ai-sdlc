@@ -78,7 +78,7 @@ git clone https://github.com/pantana-na/ai-sdlc.git
 cd ai-sdlc/ai-sdlc
 
 # 3. Wire all 4 IDEs globally using the LIVE_MCP_URL shared by your Platform Admin,
-#    and verify live auth + /health + all 8 MCP tools immediately:
+#    and verify live auth + /health + all 9 MCP tools immediately:
 ./scripts/wire-ide.sh \
   --scope user \
   --ide all \
@@ -144,6 +144,7 @@ If you ran `deploy.sh` locally (so `scripts/ide-wiring.json` exists), omit `--mc
 | **OpenAI Codex** | `.codex/mcp_config.json` + `.codex/hooks.json` | `~/.codex/mcp_config.json` + `hooks.json` |
 
 - **Zero-Proxy Automatic OIDC (`mcp_oidc_bridge.py`):** When wiring an HTTPS Cloud Run `/mcp` URL (`--transport auto`, the default), `wire-ide.sh` registers a zero-dependency Stdio-to-HTTP OIDC bridge (`mcp_oidc_bridge.py`) that auto-refreshes `gcloud auth print-identity-token` on every call—no manual `gcloud run services proxy` terminal required! (Pass `--use-proxy` if you prefer `http://127.0.0.1:8080/mcp`.)
+- **Human CLI Helpers Auto-Installed:** `wire-ide.sh` also installs `hitl-approve.sh` (1-line externalized HITL gate approval for humans; blocked from agent execution in `policy_guard.py`) and `sync-specs.sh` (lightweight `POST /v1/specs/sync` uploader) into `.ai-sdlc/scripts/` (`--scope repo`) or `~/.gemini/config/scripts/` (`--scope user`).
 
 - **Non-Destructive Merge:** Preserves all existing user MCP servers, existing user hooks, and existing `AGENTS.md` content (uses a delimited `<!-- BEGIN AI-SDLC MANAGED -->` block).
 - **Upgrade (Prunes Retired Skills Safely):**
@@ -165,7 +166,7 @@ export LIVE_MW_URL="https://<YOUR_MIDDLEWARE_SERVICE_URL>"
 TOKEN="$(gcloud auth print-identity-token)"
 curl -fsS -H "Authorization: Bearer ${TOKEN}" "${LIVE_MW_URL}/health"
 
-# 2. Verify all 8 Unified MCP tools are discoverable:
+# 2. Verify all 9 Unified MCP tools are discoverable:
 #    Note: Cloud Run IAM consumes Authorization when it contains a Google OIDC token,
 #    so direct HTTPS curl passes X-Serverless-Authorization (for Cloud Run IAM) + Authorization (for app auth):
 curl -fsS -X POST "${LIVE_MW_URL}/mcp" \
@@ -180,15 +181,28 @@ curl -s -o /dev/null -w "Unauthenticated HTTP %{http_code}\n" "${LIVE_MW_URL}/mc
 
 ---
 
-## 4. Wiring Customer Application Repositories into Cloud Build
-Copy [`ci/cloudbuild.app-template.yaml`](./ci/cloudbuild.app-template.yaml) to your customer GitHub or GitLab repository root as `cloudbuild.yaml` and attach a Cloud Build 2nd Gen trigger to enable automated Unit/PBT testing, CodeMender SAST PR gating, Cloud Run/`agent_runtime` deployment, and post-merge Spanner Knowledge Graph sync.
+## 4. Wiring Customer Application Repos (Multi-Repo `specs/` Sync & HITL Phase Gates)
+1. **Drop In CI Template:** Copy [`ci/cloudbuild.app-template.yaml`](./ci/cloudbuild.app-template.yaml) to your customer GitHub or GitLab repository root as `cloudbuild.yaml` and attach a Cloud Build 2nd Gen trigger.
+   - **Step 1:** SDD structural gate (`validate_sdlc_gate.py --phase execution`) + Unit & PBT suite.
+   - **Step 2:** CodeMender SAST gate (`cm find` or `SAST_MODE=FALLBACK_STATIC` via Ruff Bandit `--select S`).
+   - **Step 2b:** Tamper-evident HITL Gate SHA-256 verification (`validate_sdlc_gate.py --verify-hitl-gate`, mandatory `GATE_3_PROD_DEPLOY` on `prod` with four-eyes enforcement in `sovereign`/`prod`).
+   - **Step 3 (Zero Spanner IAM):** Automatically posts `specs/{discovery,baseline,features,plan}/*.md` to `POST ${_MIDDLEWARE_URL}/v1/specs/sync` via OIDC (`roles/run.invoker` only), populating multi-repo `<repo>::<spec_id>` nodes, `SpecDefinesService`, `ChunkEntityMentions`, content-hash-cached 768-dim `gemini-embedding-001` vectors, and pruning orphaned chunks.
+2. **Human HITL Gate Approval (One-Click UI or 1-Line CLI):**
+   - When the IDE agent opens `GATE_1_INCEPTION`, `GATE_2A_PRE_CODE`, `GATE_2_OPERATION`, or `GATE_3_PROD_DEPLOY` via MCP `open_phase_gate`, approve via the returned `/ui/approve/{proposal_id}` page **or**:
+     ```bash
+     ./scripts/hitl-approve.sh <PROPOSAL_ID> --reason "Reviewed SDD & WAF/SAIF compliance"
+     ```
+   - Manual ad-hoc spec sync (optional outside CI):
+     ```bash
+     ./scripts/sync-specs.sh --repo org/my-service --middleware-url "https://<LIVE_MW_URL>"
+     ```
 
 ---
 
 ## 5. Local Verification & Zero-Residual Teardown Audit
 ```bash
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/pytest -v                         # 47 Deterministic Unit + Hypothesis PBT tests
+.venv/bin/pytest -v                         # 61 Deterministic Unit + Hypothesis PBT tests
 .venv/bin/ruff check .                      # Static quality check (0 errors)
 ./scripts/verify_zero_residual.sh --env nonprod --project "${PROJECT_ID}" --region "${REGION}"
 ```
