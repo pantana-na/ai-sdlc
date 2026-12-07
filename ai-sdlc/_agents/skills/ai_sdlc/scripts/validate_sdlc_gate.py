@@ -19,13 +19,19 @@ Usage:
 """
 
 import argparse
+import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 REQUIRED_SDD_SECTIONS = [
@@ -104,8 +110,10 @@ def _load_discovery_module():
 
 def scaffold_workspace(repo_root: Path, skill_dir: Path) -> Dict[str, Any]:
     """
-    Copy `specs/` and `docs/` templates from `_agents/skills/ai_sdlc/examples/`
-    into `repo_root` without overwriting existing files.
+    Copy `specs/` (`discovery/`, `baseline/`, `features/`, `plan/`, `README.md`)
+    and `docs/` from `_agents/skills/ai_sdlc/examples/` into `repo_root` without
+    overwriting existing files. Intentionally skips `specs/templates/` so templates
+    stay authoritative inside the `ai-sdlc` skill bundle.
     """
     examples_dir = skill_dir / "examples"
     created_files: List[str] = []
@@ -120,6 +128,8 @@ def scaffold_workspace(repo_root: Path, skill_dir: Path) -> Dict[str, Any]:
         dst_root.mkdir(parents=True, exist_ok=True)
         for src_path in sorted(src_root.rglob("*")):
             rel_path = src_path.relative_to(src_root)
+            if folder_name == "specs" and rel_path.parts and rel_path.parts[0].lower() == "templates":
+                continue
             dst_path = dst_root / rel_path
             if src_path.is_dir():
                 dst_path.mkdir(parents=True, exist_ok=True)
@@ -138,6 +148,170 @@ def scaffold_workspace(repo_root: Path, skill_dir: Path) -> Dict[str, Any]:
         "source_templates": str(examples_dir.relative_to(repo_root)) if examples_dir.is_relative_to(repo_root) else str(examples_dir),
         "created_files": created_files,
         "skipped_existing_files": skipped_existing,
+    }
+
+
+VALID_HITL_GATES = ("GATE_1_INCEPTION", "GATE_2A_PRE_CODE", "GATE_2_OPERATION", "GATE_3_PROD_DEPLOY")
+
+
+def collect_gate_artifacts(repo_root: Path, gate_stage: str) -> List[Path]:
+    """Deterministically collect repo artifact files bound to a given AI-SDLC inter-phase gate."""
+    stage = gate_stage.strip().upper()
+    specs_dir = repo_root / "specs"
+    docs_dir = repo_root / "docs"
+    candidates: List[Path] = []
+
+    def _add_glob(base: Path, pattern: str) -> None:
+        if not base.exists():
+            return
+        for p in sorted(base.glob(pattern)):
+            if p.is_file() and p.name.lower() != "readme.md":
+                candidates.append(p)
+
+    if stage == "GATE_1_INCEPTION":
+        _add_glob(specs_dir / "discovery", "*.md")
+        _add_glob(specs_dir / "baseline", "*.md")
+        _add_glob(specs_dir / "features", "*.md")
+        _add_glob(docs_dir, "*waf*saif*.md")
+        _add_glob(docs_dir, "*architecture*.md")
+    elif stage == "GATE_2A_PRE_CODE":
+        _add_glob(specs_dir / "features", "*.md")
+    elif stage == "GATE_2_OPERATION":
+        _add_glob(specs_dir / "features", "*.md")
+        _add_glob(specs_dir / "plan", "*.md")
+    elif stage == "GATE_3_PROD_DEPLOY":
+        _add_glob(specs_dir / "features", "*.md")
+        _add_glob(specs_dir / "plan", "*.md")
+        _add_glob(docs_dir, "codemender-*.md")
+    else:
+        raise ValueError(f"Unsupported gate_stage '{gate_stage}'. Valid: {VALID_HITL_GATES}")
+
+    seen: set[Path] = set()
+    unique: List[Path] = []
+    for p in sorted(candidates, key=lambda x: x.relative_to(repo_root).as_posix()):
+        if p not in seen:
+            seen.add(p)
+            unique.append(p)
+    return unique
+
+
+def compute_gate_payload_sha256(repo_root: Path, gate_stage: str) -> Dict[str, Any]:
+    """Compute a deterministic tamper-evident SHA-256 over all artifacts for `gate_stage`."""
+    artifacts = collect_gate_artifacts(repo_root, gate_stage)
+    hasher = hashlib.sha256()
+    rel_paths: List[str] = []
+    for p in artifacts:
+        rel = p.relative_to(repo_root).as_posix()
+        rel_paths.append(rel)
+        file_digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        hasher.update(f"{rel}:{file_digest}\n".encode("utf-8"))
+    return {
+        "gate_stage": gate_stage.strip().upper(),
+        "artifact_paths": rel_paths,
+        "artifact_count": len(rel_paths),
+        "payload_sha256": hasher.hexdigest(),
+    }
+
+
+def verify_external_hitl_gate(
+    repo_root: Path,
+    gate_stage: str,
+    proposal_id: str,
+    hitl_url: str = "",
+    profile: str = "standard",
+    auth_token: str = "",
+) -> Dict[str, Any]:
+    """Verify tamper-evident externalized HITL gate sign-off against `hitl_policy_gate`."""
+    digest_info = compute_gate_payload_sha256(repo_root, gate_stage)
+    computed_sha = digest_info["payload_sha256"]
+    clean_profile = (profile or os.getenv("TOOLKIT_PROFILE", "standard")).strip().lower()
+    resolved_url = (hitl_url or os.getenv("AI_SDLC_HITL_URL", "")).strip().rstrip("/")
+
+    if clean_profile == "lite" and not resolved_url:
+        return {
+            **digest_info,
+            "proposal_id": proposal_id,
+            "profile": "lite",
+            "verified": True,
+            "status": "LOCAL_FALLBACK_DEGRADED",
+            "reason": "Offline/lite profile uses local IDE ask_question gate sign-off.",
+        }
+
+    if not resolved_url:
+        return {
+            **digest_info,
+            "proposal_id": proposal_id,
+            "profile": clean_profile,
+            "verified": False,
+            "status": "MISSING_HITL_GATE_URL",
+            "reason": "Pass --hitl-url or set AI_SDLC_HITL_URL to verify externalized HITL gate.",
+        }
+
+    token = auth_token or os.getenv("AI_SDLC_HITL_TOKEN", "").strip()
+    if not token and resolved_url.startswith("https://"):
+        gcloud_bin = shutil.which("gcloud")
+        if gcloud_bin:
+            proc = subprocess.run(
+                [gcloud_bin, "auth", "print-identity-token", f"--audiences={resolved_url}"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                proc = subprocess.run(
+                    [gcloud_bin, "auth", "print-identity-token"],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+            if proc.returncode == 0:
+                token = proc.stdout.strip()
+
+    query = urllib.parse.urlencode({"expected_sha256": computed_sha})
+    endpoint = f"{resolved_url}/v1/hitl/status/{urllib.parse.quote(proposal_id, safe='')}?{query}"
+    headers: Dict[str, str] = {"Accept": "application/json"}
+    if token:
+        headers["X-Serverless-Authorization"] = f"Bearer {token}"
+        headers["Authorization"] = f"Bearer {os.getenv('HUB_AUTH_TOKEN', '').strip() or 'gcloud-oidc-verified-session'}"
+
+    req = urllib.request.Request(endpoint, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            remote = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="ignore")
+        return {
+            **digest_info,
+            "proposal_id": proposal_id,
+            "profile": clean_profile,
+            "verified": False,
+            "status": f"HTTP_{exc.code}",
+            "reason": body[:400],
+        }
+    except Exception as exc:
+        return {
+            **digest_info,
+            "proposal_id": proposal_id,
+            "profile": clean_profile,
+            "verified": False,
+            "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+            "reason": str(exc),
+        }
+
+    approved_sha = str(remote.get("payload_sha256") or "").lower()
+    tamper_detected = bool(remote.get("tamper_detected")) or (bool(approved_sha) and approved_sha != computed_sha)
+    verified = bool(remote.get("approved")) and not tamper_detected and approved_sha == computed_sha
+    status = "TAMPERED_REAPPROVAL_REQUIRED" if tamper_detected else str(remote.get("status") or "UNKNOWN")
+
+    return {
+        **digest_info,
+        "proposal_id": proposal_id,
+        "profile": clean_profile,
+        "verified": verified,
+        "tamper_detected": tamper_detected,
+        "approved_payload_sha256": approved_sha,
+        "approver_email": remote.get("approver_email"),
+        "status": status,
     }
 
 
@@ -433,6 +607,34 @@ def main() -> None:
         help="Path to repository root (defaults to auto-detected project root)",
     )
     parser.add_argument(
+        "--compute-gate-hash",
+        choices=list(VALID_HITL_GATES),
+        default=None,
+        help="Compute canonical tamper-evident payload_sha256 for the given AI-SDLC inter-phase gate",
+    )
+    parser.add_argument(
+        "--verify-hitl-gate",
+        choices=list(VALID_HITL_GATES),
+        default=None,
+        help="Verify tamper-evident externalized HITL gate approval against hitl_policy_gate (fail-closed exit 1)",
+    )
+    parser.add_argument(
+        "--proposal-id",
+        default="",
+        help="HITL proposal ID to verify when using --verify-hitl-gate",
+    )
+    parser.add_argument(
+        "--hitl-url",
+        default="",
+        help="Externalized HITL Policy Gate base URL (or AI_SDLC_HITL_URL)",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=["lite", "standard", "sovereign"],
+        default=os.getenv("TOOLKIT_PROFILE", "standard"),
+        help="Toolkit strictness profile (lite|standard|sovereign)",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Output results as formatted JSON",
@@ -441,6 +643,38 @@ def main() -> None:
 
     skill_dir = Path(__file__).resolve().parents[1]
     repo_root = Path(args.repo_root).resolve() if args.repo_root else Path(__file__).resolve().parents[4]
+
+    if args.compute_gate_hash:
+        digest = compute_gate_payload_sha256(repo_root, args.compute_gate_hash)
+        if args.json:
+            print(json.dumps(digest, indent=2))
+        else:
+            print(f"[{digest['gate_stage']}] payload_sha256={digest['payload_sha256']} ({digest['artifact_count']} files)")
+            for p in digest["artifact_paths"]:
+                print(f"  - {p}")
+        return
+
+    if args.verify_hitl_gate:
+        if not args.proposal_id and args.profile != "lite":
+            print("[FAIL] --proposal-id is required with --verify-hitl-gate", file=sys.stderr)
+            raise SystemExit(1)
+        res = verify_external_hitl_gate(
+            repo_root=repo_root,
+            gate_stage=args.verify_hitl_gate,
+            proposal_id=args.proposal_id or f"LITE-{args.verify_hitl_gate}",
+            hitl_url=args.hitl_url,
+            profile=args.profile,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(
+                f"[{res['gate_stage']}] proposal={res['proposal_id']} status={res['status']} "
+                f"verified={res['verified']} sha256={res['payload_sha256']}"
+            )
+            if not res["verified"]:
+                print(f"  Detail: {res.get('reason') or 'Gate is not approved for current artifact hash'}", file=sys.stderr)
+        raise SystemExit(0 if res["verified"] else 1)
 
     init_res = None
     if args.init:

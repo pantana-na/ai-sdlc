@@ -7,6 +7,7 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY services/ ./services/
 COPY distribution/ ./distribution/
+COPY spanner/ ./spanner/
 
 RUN pip install --no-cache-dir \
     fastapi==0.165.0 \
@@ -17,6 +18,8 @@ RUN pip install --no-cache-dir \
     httpx==0.29.0 \
     google-cloud-spanner \
     google-cloud-storage \
+    google-cloud-modelarmor \
+    google-genai \
     google-auth \
     requests \
     && chown -R appuser:appuser /app

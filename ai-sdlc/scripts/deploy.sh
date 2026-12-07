@@ -163,10 +163,15 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
       --project="${PROJECT_ID}" \
       --display-name="AI-SDLC Unified MCP Middleware (${ENV_NAME})"
   fi
-  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-    --member="serviceAccount:${MW_SA}" \
-    --role="roles/aiplatform.user" \
-    --condition=None >/dev/null
+  for mw_role in \
+    roles/aiplatform.user \
+    roles/modelarmor.user \
+    roles/dlp.user; do
+    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+      --member="serviceAccount:${MW_SA}" \
+      --role="${mw_role}" \
+      --condition=None >/dev/null
+  done
 
   # Bootstrap Agent Runtime SA idempotently so Vertex AI / Model Armor roles exist before deploy
   AGENT_SA="ai-sdlc-agent-${ENV_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
@@ -296,10 +301,15 @@ gcloud builds submit "${TOOLKIT_ROOT}" \
 # Ensure Unified MCP Middleware SA can invoke Vertex AI Agent Engine (:query)
 MW_SA="ai-sdlc-mw-${ENV_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 if gcloud iam service-accounts describe "${MW_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-    --member="serviceAccount:${MW_SA}" \
-    --role="roles/aiplatform.user" \
-    --condition=None >/dev/null 2>&1 || true
+  for mw_role in \
+    roles/aiplatform.user \
+    roles/modelarmor.user \
+    roles/dlp.user; do
+    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+      --member="serviceAccount:${MW_SA}" \
+      --role="${mw_role}" \
+      --condition=None >/dev/null
+  done 2>&1 || true
 fi
 
 MW_URL="$(gcloud run services describe "${MW_SVC}" --project="${PROJECT_ID}" --region="${GCP_REGION}" --format='value(status.url)' 2>/dev/null || true)"

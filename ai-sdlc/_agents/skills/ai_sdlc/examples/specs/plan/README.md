@@ -15,5 +15,6 @@ Under the **[`ai-sdlc` master skill](../../_agents/skills/ai_sdlc/SKILL.md)** an
    - **Root Cause Analysis (RCA) Log:** If any defects, red tests, or eval regressions were investigated, summarize the 4-step RCA findings and user-selected fixes ([`_agents/rules/core_sdlc_and_safety_constitution.md`](../../_agents/rules/core_sdlc_and_safety_constitution.md) Rule 13).
    - **Resumption Guide & Next Actions:** Explicit next steps for resuming development seamlessly.
 
-## Document Naming Convention
-- `PROGRESS_REPORT_<YYYYMMDD>.md` (e.g. `PROGRESS_REPORT_20260920.md`)
+## Document Naming Convention & Frontmatter
+- `PROGRESS_REPORT_<YYYYMMDD>.md` (e.g. `PROGRESS_REPORT_20261207.md`)
+- Include standardized YAML frontmatter (`spec_id`, `repo`, `spec_kind: PROGRESS`, `workload_type`, `lifecycle_status: ACTIVE`, `owner_id`, `services`, `apis`, `requirements`) at the top of every progress report for Cloud Spanner `SdlcGraph` ingestion.

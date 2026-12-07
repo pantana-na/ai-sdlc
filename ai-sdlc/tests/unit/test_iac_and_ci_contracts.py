@@ -46,6 +46,11 @@ def test_cloudbuild_and_dockerfiles_enforce_slsa_l3_nonroot_and_no_curl_sh() -> 
     assert "infra-manager deployments apply" in cb_toolkit
     assert "validate_skills_and_plugins.py" in cb_toolkit
     assert "/health" in cb_toolkit
+    assert "/v1/specs/sync" in cb_app
+    assert "--verify-hitl-gate" in cb_app
+    assert "spanner/sync/spanner_sync.py" not in cb_app
+    tf_main = (TOOLKIT_ROOT / "terraform" / "main.tf").read_text(encoding="utf-8")
+    assert 'name  = "TOOLKIT_PROFILE"' in tf_main
     for cb in (cb_toolkit, cb_app):
         assert "SAST_MODE=FALLBACK_STATIC" in cb
         assert "ruff check --select S" in cb

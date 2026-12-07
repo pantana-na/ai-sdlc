@@ -279,6 +279,10 @@ resource "google_cloud_run_v2_service" "hitl_policy_gate" {
         value = var.environment
       }
       env {
+        name  = "TOOLKIT_PROFILE"
+        value = var.toolkit_profile
+      }
+      env {
         name  = "GCP_PROJECT"
         value = var.project_id
       }
@@ -400,6 +404,14 @@ resource "google_cloud_run_v2_service" "unified_mcp_middleware" {
         startup_cpu_boost = true
       }
       env {
+        name  = "AI_SDLC_ENV"
+        value = var.environment
+      }
+      env {
+        name  = "TOOLKIT_PROFILE"
+        value = var.toolkit_profile
+      }
+      env {
         name  = "GCP_PROJECT"
         value = var.project_id
       }
@@ -482,6 +494,15 @@ resource "google_cloud_run_v2_service_iam_member" "middleware_authorized_callers
   name     = google_cloud_run_v2_service.unified_mcp_middleware[0].name
   role     = "roles/run.invoker"
   member   = each.value
+}
+
+resource "google_cloud_run_v2_service_iam_member" "hitl_iap_invoker" {
+  count    = local.provision_cloud ? 1 : 0
+  project  = var.project_id
+  location = var.gcp_region
+  name     = google_cloud_run_v2_service.hitl_policy_gate[0].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:service-${data.google_project.current.number}@gcp-sa-iap.iam.gserviceaccount.com"
 }
 
 resource "google_cloud_run_v2_service_iam_member" "hitl_authorized_callers" {

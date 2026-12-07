@@ -2,6 +2,12 @@
 # Customer Application Repo CI/CD Template (`ci/cloudbuild.app-template.yaml`)
 # Drop into any customer GitHub or GitLab repo as `cloudbuild.yaml` and wire
 # via Cloud Build 2nd Gen Connections.
+#
+# Zero Spanner IAM needed in customer app repos!
+#   - Step 1: SDD structural gate + Unit & Property-Based Tests
+#   - Step 2: CodeMender SAST gate (or Ruff Bandit / Semgrep / Trivy fallback)
+#   - Step 2b: Tamper-evident HITL Gate SHA-256 verification (mandatory on prod)
+#   - Step 3: Post-merge `POST /v1/specs/sync` to Unified MCP Middleware (OIDC)
 # =============================================================================
 
 substitutions:
@@ -9,7 +15,11 @@ substitutions:
   _GCP_PROJECT: "customer-project-nonprod"
   _GCP_REGION: "asia-southeast1"
   _AI_REGION: "asia-southeast1"
-  _TOOLKIT_MCP_URL: "https://ai-sdlc-mcp-middleware.run.app/mcp"
+  _TOOLKIT_PROFILE: "standard"
+  _MIDDLEWARE_URL: "https://ai-sdlc-mcp-middleware.run.app"
+  _HITL_GATE_URL: "https://ai-sdlc-hitl-gate.run.app"
+  _HITL_PROPOSAL_ID: ""        # Required on prod (GATE_3_PROD_DEPLOY); optional on nonprod
+  _REPO_SLUG: "org/customer-app-service"
   _SERVICE_NAME: "customer-app-service"
   _ENABLE_CODEMENDER: "false"  # Set true once target GCP project is allowlisted for codemender-preview
 
@@ -68,13 +78,88 @@ steps:
           fi
         fi
 
-  - id: "3-post-merge-spanner-graph-sync"
-    name: "python:3.12-slim-bookworm"
+  - id: "2b-verify-hitl-gate-sha256"
+    name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
     entrypoint: "bash"
     args:
       - "-ceu"
       - |
-        echo "[Spanner Sync] Syncing updated specs/, ADRs, and CodeMender findings into governing SdlcGraph"
-        if [[ -f "spanner/sync/spanner_sync.py" ]]; then
-          python3 spanner/sync/spanner_sync.py --specs-dir specs --env "${_ENVIRONMENT}"
+        GATE_STAGE="GATE_2_OPERATION"
+        if [[ "${_ENVIRONMENT}" == "prod" ]]; then
+          GATE_STAGE="GATE_3_PROD_DEPLOY"
+          if [[ -z "${_HITL_PROPOSAL_ID}" ]]; then
+            echo "[FAIL] _HITL_PROPOSAL_ID is mandatory for prod promotion (GATE_3_PROD_DEPLOY)." >&2
+            exit 1
+          fi
         fi
+
+        if [[ -n "${_HITL_PROPOSAL_ID}" ]]; then
+          echo "[HITL Gate] Verifying tamper-evident payload_sha256 for ${_HITL_PROPOSAL_ID} ($${GATE_STAGE})..."
+          HITL_TOKEN="$$(gcloud auth print-identity-token --audiences="${_HITL_GATE_URL}" 2>/dev/null || gcloud auth print-identity-token)"
+          AI_SDLC_HITL_TOKEN="$${HITL_TOKEN}" python3 _agents/skills/ai_sdlc/scripts/validate_sdlc_gate.py \
+            --verify-hitl-gate "$${GATE_STAGE}" \
+            --proposal-id "${_HITL_PROPOSAL_ID}" \
+            --hitl-url "${_HITL_GATE_URL}" \
+            --profile "${_TOOLKIT_PROFILE}"
+        else
+          echo "[INFO] Skipping external HITL check in nonprod (_HITL_PROPOSAL_ID not set)."
+        fi
+
+  - id: "3-post-merge-spanner-graph-sync"
+    name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        echo "[Spanner Sync] Posting specs/{discovery,baseline,features,plan}/*.md to ${_MIDDLEWARE_URL}/v1/specs/sync (Zero Spanner IAM in app repo)..."
+        if [[ ! -d "specs" ]]; then
+          echo "[INFO] No specs/ directory found; skipping sync."
+          exit 0
+        fi
+        MW_TOKEN="$$(gcloud auth print-identity-token --audiences="${_MIDDLEWARE_URL}" 2>/dev/null || gcloud auth print-identity-token)"
+        python3 - "${_REPO_SLUG}" "${SHORT_SHA:-manual}" "${BRANCH_NAME:-main}" "${_MIDDLEWARE_URL}" "$${MW_TOKEN}" <<'PY'
+        import json, pathlib, sys, urllib.error, urllib.request
+
+        repo, commit_sha, branch, mw_url, token = sys.argv[1:6]
+        mw_url = mw_url.rstrip("/")
+        specs_dir = pathlib.Path("specs")
+        files = []
+        for md in sorted(specs_dir.rglob("*.md")):
+            rel = md.relative_to(specs_dir).as_posix()
+            parts = rel.split("/")
+            if md.name.lower() == "readme.md" or "templates" in [p.lower() for p in parts[:-1]]:
+                continue
+            if len(parts) >= 2 and parts[0].lower() in {"discovery", "baseline", "features", "plan"}:
+                files.append({"path": f"specs/{rel}", "content": md.read_text(encoding="utf-8")})
+            elif md.name.upper().startswith("SPEC-"):
+                files.append({"path": f"specs/{rel}", "content": md.read_text(encoding="utf-8")})
+
+        if not files:
+            print("[INFO] No spec documents found to sync.")
+            raise SystemExit(0)
+
+        payload = {
+            "repo": repo,
+            "commit_sha": commit_sha,
+            "branch": branch,
+            "lifecycle_status": "ACTIVE",
+            "generate_embeddings": True,
+            "files": files,
+        }
+        req = urllib.request.Request(
+            f"{mw_url}/v1/specs/sync",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "X-Serverless-Authorization": f"Bearer {token}",
+                "Authorization": "Bearer gcloud-oidc-verified-session",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                print(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            print(f"[FAIL] /v1/specs/sync HTTP {exc.code}: {exc.read().decode('utf-8', 'ignore')}", file=sys.stderr)
+            raise SystemExit(1)
+        PY

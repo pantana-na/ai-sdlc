@@ -26,7 +26,28 @@ DANGEROUS_SHELL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Force push to protected branch", re.compile(r"\bgit\s+push\b[^\n]*(--force|-f)\b")),
     ("Prohibited public IAM binding", re.compile(r"\b(allUsers|allAuthenticatedUsers)\b", re.IGNORECASE)),
     ("Unsafe shell sourcing of .env", re.compile(r"(^|[;&|]\s*)(source|\.)\s+[^\n]*\.env\b")),
+    ("Agent HITL self-approval CLI invocation (SAIF RAC)", re.compile(r"\bhitl-approve\.sh\b", re.IGNORECASE)),
+    ("Agent HITL self-approval API call (SAIF RAC)", re.compile(r"/v1/hitl/approve\b", re.IGNORECASE)),
+    ("Agent HITL self-approval UI bypass (SAIF RAC)", re.compile(r"/ui/approve/", re.IGNORECASE)),
 ]
+
+SELF_APPROVAL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("Agent HITL self-approval CLI invocation (SAIF RAC)", re.compile(r"\bhitl-approve\.sh\b", re.IGNORECASE)),
+    ("Agent HITL self-approval API call (SAIF RAC)", re.compile(r"/v1/hitl/approve\b", re.IGNORECASE)),
+    ("Agent HITL self-approval UI bypass (SAIF RAC)", re.compile(r"/ui/approve/", re.IGNORECASE)),
+]
+
+BROWSER_OR_HTTP_TOOLS = frozenset(
+    {
+        "browser",
+        "invoke_subagent",
+        "open_url",
+        "read_url_content",
+        "fetch",
+        "http_request",
+        "curl",
+    }
+)
 
 DESTRUCTIVE_TOOL_PREFIXES = ("delete_", "drop_", "destroy_", "wipe_", "truncate_")
 
@@ -136,6 +157,13 @@ def evaluate_pre_tool_use(event: dict[str, Any]) -> dict[str, Any]:
             for label, pattern in DANGEROUS_SHELL_PATTERNS:
                 if pattern.search(leaf):
                     return {"decision": "deny", "reason": f"Blocked dangerous pattern: {label}"}
+
+    lname = tool_name.lower()
+    if lname in BROWSER_OR_HTTP_TOOLS or any(tok in lname for tok in ("browser", "http", "fetch", "url")):
+        for leaf in _extract_leaf_strings(tool_input):
+            for label, pattern in SELF_APPROVAL_PATTERNS:
+                if pattern.search(leaf):
+                    return {"decision": "deny", "reason": f"Blocked self-approval attempt: {label}"}
 
     return {"decision": "allow", "reason": "Policy checks passed"}
 

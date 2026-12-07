@@ -1,3 +1,15 @@
+---
+spec_id: BASELINE-YYYYMMDD-001
+repo: org/service-name
+spec_kind: BASELINE
+workload_type: Regular App
+lifecycle_status: DRAFT
+owner_id: team-owner
+services: [svc-legacy-app]
+apis: [legacy-v1]
+requirements: [WAF-01, WAF-02]
+---
+
 # Brownfield Baseline Specification: [SYSTEM_OR_SUBSYSTEM_NAME]
 
 ## Document Control

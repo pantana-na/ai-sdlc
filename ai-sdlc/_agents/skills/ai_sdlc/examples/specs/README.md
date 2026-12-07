@@ -7,11 +7,6 @@ This directory serves as the **Single Source of Truth** for all formal specifica
 ```
 specs/
 ├── README.md                      # Index of all specifications and progress reports
-├── templates/
-│   ├── README.md                  # Specification authoring instructions and guidelines
-│   ├── discovery-template.md      # Optional Pre-Inception 15-Section Consolidated Discovery template
-│   ├── baseline-template.md       # Brownfield Baseline & Modernization Assessment template
-│   └── sdd-template.md            # Standardized Feature SDD template with Implementation Plan & Testing sections
 ├── discovery/                     # [Optional Pre-AI-SDLC] Consolidated multi-modal Discovery Documents
 │   └── README.md                  # Multi-modal discovery consolidation & dual-input handoff guide
 ├── baseline/                      # Baseline SDDs for existing/brownfield code
@@ -21,6 +16,8 @@ specs/
 └── plan/                          # Living implementation progress reports and milestone tracking
     └── README.md                  # Plan progress tracking protocol and execution logs index
 ```
+
+> **Authoritative Templates & Structured Frontmatter:** Canonical templates (`sdd-template.md`, `baseline-template.md`, `discovery-template.md`) live inside the `ai-sdlc` skill bundle (`_agents/skills/ai_sdlc/examples/specs/templates/`) and are intentionally **not** duplicated into application repos. Every Markdown file under `specs/{discovery,baseline,features,plan}/` MUST start with the standardized YAML frontmatter header (`spec_id`, `repo`, `spec_kind`, `workload_type`, `lifecycle_status`, `owner_id`, `services`, `apis`, `requirements`) so multi-repo post-merge sync (`POST /v1/specs/sync`) cleanly namespaces keys as `<repo>::<spec_id>` and populates `SpecDefinesService` and `ChunkEntityMentions` edges in Cloud Spanner `SdlcGraph`.
 
 ---
 

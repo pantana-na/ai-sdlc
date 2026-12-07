@@ -128,6 +128,46 @@ UNIFIED_MCP_TOOLS: list[dict[str, Any]] = [
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "requiresHitl": True},
     },
     {
+        "name": "open_phase_gate",
+        "description": "Open a tamper-evident externalized HITL phase gate proposal (GATE_1_INCEPTION, GATE_2A_PRE_CODE, GATE_2_OPERATION, GATE_3_PROD_DEPLOY) bound to artifact payload_sha256. Returns one-click approval UI URL and CLI command; NEVER approves.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "gate_stage": {
+                    "type": "string",
+                    "enum": ["GATE_1_INCEPTION", "GATE_2A_PRE_CODE", "GATE_2_OPERATION", "GATE_3_PROD_DEPLOY"],
+                    "description": "Target AI-SDLC inter-phase gate boundary.",
+                },
+                "proposal_id": {
+                    "type": "string",
+                    "description": "Unique gate proposal ID (e.g., GATE1-SPEC-20261207-ORDER-API).",
+                },
+                "payload_sha256": {
+                    "type": "string",
+                    "description": "64-char hex SHA-256 digest of the phase artifacts being signed off.",
+                },
+                "proposer_email": {
+                    "type": "string",
+                    "description": "Authenticated developer/author email opening the phase gate.",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Concise summary of artifacts, tests, and compliance status for the human reviewer.",
+                },
+                "repo": {"type": "string", "default": "", "description": "Optional repo slug (e.g., org/order-service)."},
+                "artifact_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                    "description": "List of repo-relative artifact paths covered by payload_sha256.",
+                },
+            },
+            "required": ["gate_stage", "proposal_id", "payload_sha256", "proposer_email", "summary"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "requiresHitl": True},
+    },
+    {
         "name": "get_hitl_approval_status",
         "description": "Query the live Externalized HITL Policy Gate for the signed approval state of a proposal.",
         "inputSchema": {
@@ -560,6 +600,54 @@ async def _invoke_agent_runtime(target_agent: str, prompt: str, session_id: str)
     return {"status": "OK", "target_agent": target_agent, "agent_output": unwrapped}
 
 
+async def _open_hitl_phase_gate(args: dict[str, Any]) -> dict[str, Any]:
+    """Open an externalized HITL phase gate proposal on `hitl_policy_gate` (NEVER self-approves)."""
+    hitl_url = os.getenv("HITL_GATE_URL", "").strip().rstrip("/")
+    proposal_id = str(args.get("proposal_id", "")).strip()
+    gate_stage = str(args.get("gate_stage", "")).strip().upper()
+    payload_sha256 = str(args.get("payload_sha256", "")).strip().lower()
+    proposer_email = str(args.get("proposer_email", "")).strip()
+    summary = str(args.get("summary", "")).strip()
+    repo = str(args.get("repo", "")).strip()
+    artifact_paths = [str(p) for p in (args.get("artifact_paths") or []) if str(p).strip()]
+
+    if not re.fullmatch(r"[0-9a-f]{64}", payload_sha256):
+        raise HTTPException(status_code=400, detail="payload_sha256 must be a 64-char lowercase hex SHA-256 digest")
+
+    if not hitl_url:
+        return {
+            "status": "LOCAL_FALLBACK_DEGRADED",
+            "proposal_id": proposal_id,
+            "gate_stage": gate_stage,
+            "payload_sha256": payload_sha256,
+            "reason": "HITL_GATE_URL not configured (lite/offline profile); fall back to local ask_question sign-off.",
+        }
+
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if hitl_url.startswith("https://"):
+        id_token = _mint_cloud_run_id_token(hitl_url)
+        headers["X-Serverless-Authorization"] = f"Bearer {id_token}"
+        headers["Authorization"] = f"Bearer {os.getenv('HUB_AUTH_TOKEN', '').strip() or 'gcloud-oidc-verified-session'}"
+
+    body = {
+        "proposal_id": proposal_id,
+        "gate_stage": gate_stage,
+        "payload_sha256": payload_sha256,
+        "proposer_email": proposer_email,
+        "summary": summary,
+        "repo": repo,
+        "artifact_paths": artifact_paths,
+    }
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(f"{hitl_url}/v1/hitl/propose", headers=headers, json=body)
+        if resp.status_code >= 400:
+            return {"status": "UPSTREAM_ERROR", "http_status": resp.status_code, "detail": resp.text[:400]}
+        data = resp.json()
+        data.setdefault("approval_ui_url", f"{hitl_url}/ui/approve/{proposal_id}")
+        data.setdefault("approval_cli_command", f"./scripts/hitl-approve.sh {proposal_id}")
+        return data
+
+
 async def _query_hitl_status(proposal_id: str) -> dict[str, Any]:
     """Query live Externalized HITL Policy Gate for persisted proposal approval status."""
     hitl_url = os.getenv("HITL_GATE_URL", "").strip().rstrip("/")
@@ -617,6 +705,62 @@ def _mcp_tool_response(rpc_id: str | int | None, payload: dict[str, Any], is_err
             "isError": is_error,
         },
     }
+
+
+_STATIC_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")),
+    ("PEM Private Key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+]
+
+
+def _screen_spec_text_for_sync(path: str, content: str) -> dict[str, Any]:
+    """Centralized DLP/Secret + Model Armor screening before writing app specs to Spanner."""
+    for label, pattern in _STATIC_SECRET_PATTERNS:
+        if pattern.search(content):
+            return {"blocked": True, "source": "static_secret_guard", "reason": f"{label} detected in {path}"}
+
+    template_id = os.getenv("MODEL_ARMOR_TEMPLATE_ID", "").strip()
+    if template_id and os.getenv("GCP_PROJECT"):
+        try:
+            from google.api_core.client_options import ClientOptions
+            from google.cloud import modelarmor_v1
+
+            m = re.search(r"/locations/([^/]+)/templates/", template_id)
+            loc = m.group(1) if m else os.getenv("AI_REGION", "asia-southeast1")
+            client = modelarmor_v1.ModelArmorClient(
+                client_options=ClientOptions(api_endpoint=f"modelarmor.{loc}.rep.googleapis.com")
+            )
+            req = modelarmor_v1.SanitizeUserPromptRequest(
+                name=template_id,
+                user_prompt_data=modelarmor_v1.DataItem(text=content[:12000]),
+            )
+            res = client.sanitize_user_prompt(request=req)
+            match_state = getattr(res.sanitization_result, "filter_match_state", None)
+            if match_state is not None and "MATCH_FOUND" in str(match_state):
+                return {
+                    "blocked": True,
+                    "source": "model_armor_live",
+                    "reason": f"Model Armor / Cloud DLP blocked spec '{path}' ({match_state})",
+                }
+            return {"blocked": False, "source": "model_armor_live"}
+        except Exception:
+            return {"blocked": False, "source": "static_fallback_degraded"}
+    return {"blocked": False, "source": "static_only"}
+
+
+class SpecFileItem(BaseModel):
+    path: str
+    content: str
+
+
+class SpecsSyncRequest(BaseModel):
+    repo: str
+    commit_sha: str = ""
+    branch: str = "main"
+    lifecycle_status: str = "ACTIVE"
+    generate_embeddings: bool = True
+    files: list[SpecFileItem]
 
 
 class JsonRpcRequest(BaseModel):
@@ -708,6 +852,88 @@ async def marketplace_feed(
         "require_kms_signature": snap.get("require_kms_signature", True),
         "skills": snap.get("skills", []),
         "unified_mcp_endpoint": "/mcp",
+    }
+
+
+@app.post("/v1/specs/sync")
+async def sync_specs_endpoint(
+    req: SpecsSyncRequest,
+    _caller: str = Depends(require_zero_trust_auth),
+) -> dict[str, Any]:
+    """Centralized Zero-Trust multi-repo `specs/` sync endpoint (zero Spanner IAM needed in app repos)."""
+    clean_repo = req.repo.strip().strip("/")
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+){0,3}", clean_repo):
+        raise HTTPException(status_code=400, detail=f"Invalid repo slug: {req.repo!r}")
+    if not req.files or len(req.files) > 100:
+        raise HTTPException(status_code=400, detail="files must contain between 1 and 100 Markdown documents")
+
+    clean_status = req.lifecycle_status.strip().upper()
+    if clean_status not in {"DRAFT", "PROPOSED", "ACTIVE", "IMPLEMENTED", "SUPERSEDED"}:
+        raise HTTPException(status_code=400, detail=f"Unsupported lifecycle_status: {req.lifecycle_status!r}")
+
+    screening_sources: set[str] = set()
+    file_dicts: list[dict[str, str]] = []
+    for item in req.files:
+        if len(item.content) > 262_144:
+            raise HTTPException(status_code=413, detail=f"Spec file '{item.path}' exceeds 256 KiB limit")
+        verdict = await asyncio.to_thread(_screen_spec_text_for_sync, item.path, item.content)
+        screening_sources.add(str(verdict.get("source", "static_only")))
+        if verdict.get("blocked"):
+            raise HTTPException(
+                status_code=422,
+                detail={"status": "POLICY_SCREENING_BLOCKED", "reason": verdict.get("reason")},
+            )
+        file_dicts.append({"path": item.path, "content": item.content})
+
+    from spanner.sync.spanner_sync import build_spec_documents_payload, sync_spec_files_to_spanner
+
+    project = os.getenv("GCP_PROJECT", "").strip()
+    instance_id = os.getenv("SPANNER_INSTANCE", "").strip()
+    database_id = os.getenv("SPANNER_DATABASE", "").strip()
+    ai_region = os.getenv("AI_REGION", "asia-southeast1").strip()
+
+    if not (project and instance_id and database_id):
+        specs, chunks, spec_svcs, mentions = build_spec_documents_payload(
+            file_dicts,
+            default_repo=clean_repo,
+            default_lifecycle_status=clean_status,
+        )
+        return {
+            "status": "DRY_RUN_NO_SPANNER",
+            "persisted_in_spanner": False,
+            "repo": clean_repo,
+            "commit_sha": req.commit_sha,
+            "branch": req.branch,
+            "screening": sorted(screening_sources),
+            "spec_ids": [sp["spec_id"] for sp in specs],
+            "counts": {
+                "Specs": len(specs),
+                "DocumentChunks": len(chunks),
+                "SpecDefinesService": len(spec_svcs),
+                "ChunkEntityMentions": len(mentions),
+            },
+        }
+
+    result = await asyncio.to_thread(
+        sync_spec_files_to_spanner,
+        file_dicts,
+        repo=clean_repo,
+        project=project,
+        instance_id=instance_id,
+        database_id=database_id,
+        environment=os.getenv("AI_SDLC_ENV", "nonprod"),
+        default_lifecycle_status=clean_status,
+        generate_embeddings=req.generate_embeddings,
+        ai_region=ai_region,
+    )
+    return {
+        "status": "OK",
+        "persisted_in_spanner": True,
+        "repo": clean_repo,
+        "commit_sha": req.commit_sha,
+        "branch": req.branch,
+        "screening": sorted(screening_sources),
+        **result,
     }
 
 
@@ -816,6 +1042,10 @@ async def mcp_endpoint(
             payload = await _invoke_agent_runtime(
                 "autonomous_coder", prompt, str(args.get("session_id", "mcp-coder-session"))
             )
+            return _mcp_tool_response(rpc.id, payload)
+
+        if tool_name == "open_phase_gate":
+            payload = await _open_hitl_phase_gate(args)
             return _mcp_tool_response(rpc.id, payload)
 
         if tool_name == "get_hitl_approval_status":

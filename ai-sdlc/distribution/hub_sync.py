@@ -659,6 +659,19 @@ def hydrate_workspace(
     bridge_script_abs = dst_hooks / "mcp_oidc_bridge.py"
     managed_files.append(str(dst_hooks.relative_to(install_root)).rstrip("/") + "/")
 
+    # 2b. Hydrate Human CLI Helpers (`hitl-approve.sh`, `sync-specs.sh`)
+    dst_cli_scripts = install_root / ("scripts" if scope == "user" else ".ai-sdlc/scripts")
+    copied_cli = False
+    for script_name in ("hitl-approve.sh", "sync-specs.sh"):
+        src_script = toolkit_root / "scripts" / script_name
+        if src_script.exists():
+            dst_cli_scripts.mkdir(parents=True, exist_ok=True)
+            dst_script = dst_cli_scripts / script_name
+            shutil.copy2(src_script, dst_script)
+            copied_cli = True
+    if copied_cli:
+        managed_files.append(str(dst_cli_scripts.relative_to(install_root)).rstrip("/") + "/")
+
     # 3. Hydrate AGENTS.md Non-Destructively
     agents_md_mode = hydrate_agents_md(toolkit_root=toolkit_root, target_dir=install_root)
     if agents_md_mode != "skipped":

@@ -56,7 +56,7 @@ def test_middleware_enforces_zero_trust_auth_and_dual_health_probes() -> None:
     tools_resp = client.post("/mcp", json={"method": "tools/list"}, headers=headers)
     assert tools_resp.status_code == 200
     tools = tools_resp.json()["result"]["tools"]
-    assert len(tools) == 8
+    assert len(tools) == 9
     for tool in tools:
         assert "inputSchema" in tool and tool["inputSchema"]["type"] == "object"
         assert "description" in tool
@@ -479,3 +479,177 @@ def test_scripts_and_agent_envelope_and_oidc_bridge_contracts(monkeypatch) -> No
     pol = mw_mod._query_spanner_policies("GCP-WAF")
     assert pol["source"].startswith("mcp_toolbox://")
     assert pol["count"] == 1
+
+
+def test_specs_sync_endpoint_phase_gate_tool_hitl_ui_four_eyes_and_anti_self_approval(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    import distribution.hooks.policy_guard as pg_mod
+    import services.hitl_policy_gate.app as hitl_mod
+    import services.marketplace_middleware.app as mw_mod
+
+    # 1. Unified MCP tools expose `open_phase_gate` and NEVER expose `approve` (SAIF RAC)
+    tool_names = [t["name"] for t in mw_mod.UNIFIED_MCP_TOOLS]
+    assert "open_phase_gate" in tool_names
+    assert all("approve" not in name for name in tool_names)
+
+    # 2. POST /v1/specs/sync dry-run validates multi-repo frontmatter and blocks secrets (HTTP 422)
+    monkeypatch.delenv("SPANNER_INSTANCE", raising=False)
+    monkeypatch.delenv("MODEL_ARMOR_TEMPLATE_ID", raising=False)
+    mw_client = TestClient(mw_mod.app)
+    auth = {"Authorization": "Bearer verified-oidc-test-token-12345"}
+
+    ok_resp = mw_client.post(
+        "/v1/specs/sync",
+        headers=auth,
+        json={
+            "repo": "org/order-service",
+            "commit_sha": "abc1234",
+            "files": [
+                {
+                    "path": "specs/features/SPEC-20261207-ORDER.md",
+                    "content": (
+                        "---\n"
+                        "spec_id: SPEC-20261207-ORDER\n"
+                        "repo: org/order-service\n"
+                        "spec_kind: FEATURE\n"
+                        "workload_type: Hybrid\n"
+                        "lifecycle_status: ACTIVE\n"
+                        "owner_id: team-checkout\n"
+                        "services: [svc-order-api]\n"
+                        "apis: [orders-v1]\n"
+                        "requirements: [WAF-01, OVERLAY-PDPA-01]\n"
+                        "---\n# Order API\n## Design\nEnforces SAIF-RAC.\n"
+                    ),
+                }
+            ],
+        },
+    )
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()
+    assert body["spec_ids"] == ["org/order-service::SPEC-20261207-ORDER"]
+    assert body["counts"]["SpecDefinesService"] == 1
+    assert body["counts"]["ChunkEntityMentions"] >= 4
+
+    bad_secret_resp = mw_client.post(
+        "/v1/specs/sync",
+        headers=auth,
+        json={
+            "repo": "org/order-service",
+            "files": [
+                {
+                    "path": "specs/features/SPEC-LEAK.md",
+                    "content": "# Leak\nAKIAIOSFODNN7EXAMPLE\n",
+                }
+            ],
+        },
+    )
+    assert bad_secret_resp.status_code == 422
+
+    # 3. HITL Policy Gate: propose -> HTML approval UI -> tamper detection -> sovereign four-eyes 403
+    hitl_mod._PROPOSAL_STORE.clear()
+    hitl_mod._APPROVAL_STORE.clear()
+    hitl_mod._IDEMPOTENCY_STORE.clear()
+    monkeypatch.setenv("TOOLKIT_PROFILE", "sovereign")
+    monkeypatch.setenv("AI_SDLC_ENV", "nonprod")
+    hitl_client = TestClient(hitl_mod.app)
+
+    good_sha = "a" * 64
+    tampered_sha = "b" * 64
+    prop = hitl_client.post(
+        "/v1/hitl/propose",
+        headers=auth,
+        json={
+            "proposal_id": "GATE2A-ORDER-01",
+            "gate_stage": "GATE_2A_PRE_CODE",
+            "payload_sha256": good_sha,
+            "proposer_email": "dev@example.com",
+            "summary": "10-section Order API SDD ready for coding.",
+            "repo": "org/order-service",
+            "artifact_paths": ["specs/features/SPEC-20261207-ORDER.md"],
+        },
+    )
+    assert prop.status_code == 200
+    assert prop.json()["four_eyes_required"] is True
+
+    # GET HTML Approval UI renders proposal & form safely
+    ui_get = hitl_client.get("/ui/approve/GATE2A-ORDER-01", headers={"X-Authenticated-Email": "lead@example.com"})
+    assert ui_get.status_code == 200
+    assert "GATE_2A_PRE_CODE" in ui_get.text
+    assert good_sha in ui_get.text
+
+    # Sovereign four-eyes blocks proposer self-approval (HTTP 403)
+    self_approve = hitl_client.post(
+        "/v1/hitl/approve",
+        headers={
+            **auth,
+            "X-Authenticated-Email": "dev@example.com",
+            "X-Idempotency-Key": "idem-self-approve-1234",
+        },
+        json={"proposal_id": "GATE2A-ORDER-01", "payload_sha256": good_sha, "ttl_seconds": 600},
+    )
+    assert self_approve.status_code == 403
+    assert self_approve.json()["detail"]["error"] == "FOUR_EYES_VIOLATION"
+
+    # Second reviewer approves via one-click HTML UI POST
+    ui_post = hitl_client.post(
+        "/ui/approve/GATE2A-ORDER-01",
+        headers={**auth, "X-Authenticated-Email": "lead@example.com"},
+        data={"payload_sha256": good_sha, "idempotency_key": "idem-ui-approve-1234", "reason": "LGTM"},
+    )
+    assert ui_post.status_code == 200
+    assert "signed by" in ui_post.text
+
+    # Status passes with matching SHA-256 and fails with TAMPERED_REAPPROVAL_REQUIRED on mismatch
+    st_ok = hitl_client.get(f"/v1/hitl/status/GATE2A-ORDER-01?expected_sha256={good_sha}")
+    assert st_ok.status_code == 200
+    assert st_ok.json()["approved"] is True
+    assert st_ok.json()["tamper_detected"] is False
+
+    st_tampered = hitl_client.get(f"/v1/hitl/status/GATE2A-ORDER-01?expected_sha256={tampered_sha}")
+    assert st_tampered.status_code == 200
+    assert st_tampered.json()["approved"] is False
+    assert st_tampered.json()["tamper_detected"] is True
+    assert st_tampered.json()["status"] == "TAMPERED_REAPPROVAL_REQUIRED"
+
+    # Standard nonprod profile allows developer self-approval (audited)
+    monkeypatch.setenv("TOOLKIT_PROFILE", "standard")
+    monkeypatch.setenv("AI_SDLC_ENV", "nonprod")
+    hitl_client.post(
+        "/v1/hitl/propose",
+        headers=auth,
+        json={
+            "proposal_id": "GATE1-STD-01",
+            "gate_stage": "GATE_1_INCEPTION",
+            "payload_sha256": good_sha,
+            "proposer_email": "dev@example.com",
+        },
+    )
+    std_ok = hitl_client.post(
+        "/v1/hitl/approve",
+        headers={
+            **auth,
+            "X-Authenticated-Email": "dev@example.com",
+            "X-Idempotency-Key": "idem-std-self-1234",
+        },
+        json={"proposal_id": "GATE1-STD-01", "payload_sha256": good_sha, "ttl_seconds": 600},
+    )
+    assert std_ok.status_code == 200
+    assert std_ok.json()["status"] == "APPROVED"
+
+    # 4. policy_guard.py blocks agent HITL self-approval via CLI, curl, or browser while allowing MD docs
+    assert pg_mod.evaluate_pre_tool_use(
+        {"tool_name": "run_command", "tool_input": {"CommandLine": "./scripts/hitl-approve.sh GATE1-STD-01"}}
+    )["decision"] == "deny"
+    assert pg_mod.evaluate_pre_tool_use(
+        {"tool_name": "run_command", "tool_input": {"CommandLine": "curl -X POST https://hitl/v1/hitl/approve"}}
+    )["decision"] == "deny"
+    assert pg_mod.evaluate_pre_tool_use(
+        {"tool_name": "browser", "tool_input": {"url": "https://hitl/ui/approve/GATE1-STD-01"}}
+    )["decision"] == "deny"
+    assert pg_mod.evaluate_pre_tool_use(
+        {
+            "tool_name": "write_file",
+            "tool_input": {"Path": "docs/runbook.md", "Content": "Run ./scripts/hitl-approve.sh <ID>"},
+        }
+    )["decision"] == "allow"

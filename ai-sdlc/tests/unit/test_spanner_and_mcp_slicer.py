@@ -110,3 +110,147 @@ def test_spanner_sync_unions_manifest_and_effective_seed_overlays(tmp_path: Path
     bad_eff.write_text(yaml.safe_dump({"compliance_overlays": ["nonexistent_overlay"]}), encoding="utf-8")
     with pytest.raises(ValueError, match="Unknown compliance overlay"):
         build_sync_payload(seed_copy, environment="nonprod", effective_seed_path=bad_eff)
+
+
+def test_spanner_sync_ingests_all_4_spec_dirs_frontmatter_edges_cache_and_orphans(tmp_path: Path) -> None:
+    from spanner.sync.spanner_sync import (
+        build_spec_documents_payload,
+        compute_orphan_chunk_ids,
+        select_chunks_needing_embeddings,
+    )
+
+    files = [
+        {
+            "path": "specs/discovery/DISCOVERY-20261207-CHECKOUT.md",
+            "content": (
+                "---\n"
+                "spec_id: DISCOVERY-20261207-CHECKOUT\n"
+                "repo: org/order-service\n"
+                "spec_kind: DISCOVERY\n"
+                "workload_type: Regular App\n"
+                "lifecycle_status: ACTIVE\n"
+                "owner_id: team-checkout\n"
+                "services: [svc-order-api]\n"
+                "apis: [orders-v1]\n"
+                "requirements: [WAF-01]\n"
+                "---\n# Checkout Discovery\n## Notes\nMust satisfy OVERLAY-PDPA-01.\n"
+            ),
+        },
+        {
+            "path": "specs/baseline/system-overview.md",
+            "content": (
+                "---\n"
+                "spec_id: BASELINE-SYSTEM-OVERVIEW\n"
+                "repo: org/order-service\n"
+                "spec_kind: BASELINE\n"
+                "workload_type: Regular App\n"
+                "lifecycle_status: ACTIVE\n"
+                "owner_id: team-checkout\n"
+                "services: [svc-order-api]\n"
+                "---\n# Order Baseline\n## Legacy\nExisting API.\n"
+            ),
+        },
+        {
+            "path": "specs/baseline/system-overview.md",
+            "content": (
+                "---\n"
+                "spec_id: BASELINE-SYSTEM-OVERVIEW\n"
+                "repo: org/billing-service\n"
+                "spec_kind: BASELINE\n"
+                "workload_type: AI Agent\n"
+                "lifecycle_status: DRAFT\n"
+                "owner_id: team-billing\n"
+                "services: [svc-billing-api]\n"
+                "---\n# Billing Baseline\n## Legacy\nUses SAIF-PIJ.\n"
+            ),
+        },
+        {
+            "path": "specs/features/SPEC-20261207-ORDER-API.md",
+            "content": (
+                "---\n"
+                "spec_id: SPEC-20261207-ORDER-API\n"
+                "repo: org/order-service\n"
+                "spec_kind: FEATURE\n"
+                "workload_type: Hybrid\n"
+                "lifecycle_status: ACTIVE\n"
+                "owner_id: team-checkout\n"
+                "services: [svc-order-api]\n"
+                "apis: [orders-v1]\n"
+                "requirements: [WAF-01, WAF-02, OVERLAY-PDPA-01]\n"
+                "---\n# Order API Spec\n## Security\nEnforces SAIF-RAC and ADR-009.\n"
+            ),
+        },
+        {
+            "path": "specs/plan/PROGRESS_REPORT_20261207.md",
+            "content": (
+                "---\n"
+                "spec_id: PROGRESS-20261207\n"
+                "repo: org/order-service\n"
+                "spec_kind: PROGRESS\n"
+                "workload_type: Hybrid\n"
+                "lifecycle_status: ACTIVE\n"
+                "owner_id: team-checkout\n"
+                "---\n# Progress Report\n## Status\nLinked to SPEC-20261207-ORDER-API.\n"
+            ),
+        },
+        # Templates and README must always be skipped
+        {"path": "specs/templates/sdd-template.md", "content": "# Template\n"},
+        {"path": "specs/features/README.md", "content": "# Readme\n"},
+    ]
+
+    specs, chunks, spec_svcs, mentions = build_spec_documents_payload(files)
+    specs_by_id = {sp["spec_id"]: sp for sp in specs}
+
+    # Multi-repo isolation: both repos' specs/baseline/system-overview.md coexist cleanly!
+    assert "org/order-service::BASELINE-SYSTEM-OVERVIEW" in specs_by_id
+    assert "org/billing-service::BASELINE-SYSTEM-OVERVIEW" in specs_by_id
+    assert specs_by_id["org/billing-service::BASELINE-SYSTEM-OVERVIEW"]["workload_type"] == "AI Agent"
+    assert specs_by_id["org/billing-service::BASELINE-SYSTEM-OVERVIEW"]["lifecycle_status"] == "DRAFT"
+    assert {sp["spec_kind"] for sp in specs} == {"DISCOVERY", "BASELINE", "FEATURE", "PROGRESS"}
+
+    # SpecDefinesService edges populated from frontmatter
+    assert {"spec_id": "org/order-service::SPEC-20261207-ORDER-API", "service_id": "svc-order-api"} in spec_svcs
+    assert {"spec_id": "org/billing-service::BASELINE-SYSTEM-OVERVIEW", "service_id": "svc-billing-api"} in spec_svcs
+
+    # ChunkEntityMentions covers REQ (frontmatter + inline), API, SERVICE, SPEC
+    mention_pairs = {(m["entity_type"], m["entity_id"]) for m in mentions}
+    assert ("REQ", "WAF-01") in mention_pairs
+    assert ("REQ", "OVERLAY-PDPA-01") in mention_pairs
+    assert ("REQ", "SAIF-RAC") in mention_pairs
+    assert ("REQ", "ADR-009") in mention_pairs
+    assert ("API", "orders-v1") in mention_pairs
+    assert ("SERVICE", "svc-order-api") in mention_pairs
+    assert ("SPEC", "org/order-service::SPEC-20261207-ORDER-API") in mention_pairs
+
+    # Content-hash embedding cache skips unchanged chunks that already have embeddings
+    existing_state = {chunks[0]["chunk_id"]: (chunks[0]["content_sha256"], True)}
+    stale = select_chunks_needing_embeddings(chunks, existing_state)
+    assert all(c["chunk_id"] != chunks[0]["chunk_id"] for c in stale)
+    assert len(stale) == len(chunks) - 1
+
+    # Orphan chunk pruning identifies deleted/renamed chunks atomically per source_path
+    orphans = compute_orphan_chunk_ids(
+        existing_chunks_by_source={"org/order-service::specs/features/SPEC-1.md": {"chk-keep", "chk-old"}},
+        current_chunks_by_source={"org/order-service::specs/features/SPEC-1.md": {"chk-keep", "chk-new"}},
+    )
+    assert orphans == ["chk-old"]
+
+
+def test_pbt_multi_repo_namespace_isolation_never_collides() -> None:
+    from hypothesis import given
+    from hypothesis import strategies as st
+
+    from spanner.sync.spanner_sync import namespace_source_path, namespace_spec_id
+
+    slug = st.from_regex(r"[a-z]{2,8}/[a-z]{2,10}", fullmatch=True)
+
+    @given(repo_a=slug, repo_b=slug)
+    def _prop(repo_a: str, repo_b: str) -> None:
+        if repo_a == repo_b:
+            return
+        assert namespace_spec_id("BASELINE-OVERVIEW", repo_a) != namespace_spec_id("BASELINE-OVERVIEW", repo_b)
+        assert namespace_source_path("specs/baseline/system-overview.md", repo_a) != namespace_source_path(
+            "specs/baseline/system-overview.md", repo_b
+        )
+
+    _prop()

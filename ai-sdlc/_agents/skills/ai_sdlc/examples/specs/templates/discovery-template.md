@@ -1,3 +1,15 @@
+---
+spec_id: DISCOVERY-YYYYMMDD-001
+repo: org/service-name
+spec_kind: DISCOVERY
+workload_type: Hybrid
+lifecycle_status: DRAFT
+owner_id: team-owner
+services: []
+apis: []
+requirements: [WAF-01, WAF-02]
+---
+
 # Discovery Document: [PROJECT_NAME]
 
 ## 1. Document Control

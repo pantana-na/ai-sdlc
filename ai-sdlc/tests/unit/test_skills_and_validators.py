@@ -73,6 +73,7 @@ def test_all_8_mcp_tools_wired_in_rules_and_skills_and_zero_legacy_rule_links(tm
         "propose_adr_or_spec_sync",
         "run_codemender_audit",
         "run_autonomous_pr_task",
+        "open_phase_gate",
         "get_hitl_approval_status",
     )
     ai_sdlc_md = (TOOLKIT_ROOT / "_agents" / "skills" / "ai_sdlc" / "SKILL.md").read_text(encoding="utf-8")
@@ -103,3 +104,46 @@ def test_all_8_mcp_tools_wired_in_rules_and_skills_and_zero_legacy_rule_links(tm
     )
     errs = lint_skill_dir(bad_skill)
     assert any("removed legacy rule" in e for e in errs)
+
+
+def test_slim_scaffolding_omits_templates_and_gate_hash_detects_tampering(tmp_path: Path) -> None:
+    import importlib.util
+
+    gate_script = TOOLKIT_ROOT / "_agents" / "skills" / "ai_sdlc" / "scripts" / "validate_sdlc_gate.py"
+    spec = importlib.util.spec_from_file_location("validate_sdlc_gate", gate_script)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    skill_dir = TOOLKIT_ROOT / "_agents" / "skills" / "ai_sdlc"
+    init_res = mod.scaffold_workspace(tmp_path, skill_dir)
+    assert init_res["status"] == "INITIALIZED"
+    assert (tmp_path / "specs" / "features").is_dir()
+    assert (tmp_path / "specs" / "baseline").is_dir()
+    assert (tmp_path / "specs" / "discovery").is_dir()
+    assert (tmp_path / "specs" / "plan").is_dir()
+    # Templates MUST remain inside the skill bundle, never duplicated into customer repos
+    assert not (tmp_path / "specs" / "templates").exists()
+
+    # Deterministic gate SHA-256 changes immediately if spec is edited post-approval
+    spec_file = tmp_path / "specs" / "features" / "SPEC-20261207-ORDER.md"
+    spec_file.write_text("# Order API v1\n", encoding="utf-8")
+    h1 = mod.compute_gate_payload_sha256(tmp_path, "GATE_2A_PRE_CODE")
+    h2 = mod.compute_gate_payload_sha256(tmp_path, "GATE_2A_PRE_CODE")
+    assert h1["payload_sha256"] == h2["payload_sha256"]
+    assert h1["artifact_paths"] == ["specs/features/SPEC-20261207-ORDER.md"]
+
+    spec_file.write_text("# Order API v1 (tampered after approval)\n", encoding="utf-8")
+    h3 = mod.compute_gate_payload_sha256(tmp_path, "GATE_2A_PRE_CODE")
+    assert h3["payload_sha256"] != h1["payload_sha256"]
+
+    # Lite profile gracefully falls back offline
+    lite_res = mod.verify_external_hitl_gate(
+        repo_root=tmp_path,
+        gate_stage="GATE_2A_PRE_CODE",
+        proposal_id="GATE2A-TEST",
+        hitl_url="",
+        profile="lite",
+    )
+    assert lite_res["verified"] is True
+    assert lite_res["status"] == "LOCAL_FALLBACK_DEGRADED"

@@ -1,3 +1,15 @@
+---
+spec_id: SPEC-YYYYMMDD-001
+repo: org/service-name
+spec_kind: FEATURE
+workload_type: Hybrid
+lifecycle_status: DRAFT
+owner_id: team-owner
+services: [svc-example-api]
+apis: [example-v1]
+requirements: [WAF-01, WAF-02, SAIF-PIJ, SAIF-RAC]
+---
+
 # Enterprise Solution Design & Specification: [SPEC-YYYYMMDD-TITLE]
 
 ## Document Control
