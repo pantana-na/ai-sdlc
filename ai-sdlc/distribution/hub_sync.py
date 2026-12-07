@@ -40,8 +40,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from distribution.kms_signer import verify_zip_signature
-
 SUPPORTED_IDES = ("antigravity", "claude", "copilot", "codex")
 MANAGED_TAG = "ai-sdlc-hub-sync"
 ANTIGRAVITY_HOOK_KEY = "ai-sdlc-policy-guard"
@@ -111,7 +109,10 @@ def atomic_write_text(target: Path, text: str) -> None:
 def _read_json_or_empty(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return {}
+    return json.loads(raw)
 
 
 def _is_local_proxy_url(url: str) -> bool:
@@ -434,6 +435,8 @@ def pull_verified_skills_from_hub(
         )
         sig_b64 = resp_headers.get("x-ai-sdlc-kms-signature", "").strip()
         if require_kms_signature:
+            from distribution.kms_signer import verify_zip_signature
+
             assert public_key_pem is not None  # noqa: S101 - guarded at function entry
             if not sig_b64 or not verify_zip_signature(zip_bytes, sig_b64, public_key_pem):
                 raise ValueError(

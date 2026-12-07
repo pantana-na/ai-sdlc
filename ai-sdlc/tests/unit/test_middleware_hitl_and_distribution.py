@@ -653,3 +653,54 @@ def test_specs_sync_endpoint_phase_gate_tool_hitl_ui_four_eyes_and_anti_self_app
             "tool_input": {"Path": "docs/runbook.md", "Content": "Run ./scripts/hitl-approve.sh <ID>"},
         }
     )["decision"] == "allow"
+
+
+
+def test_hub_sync_handles_empty_json_configs_and_stays_pure_stdlib_without_from_hub(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from distribution.hub_sync import (
+        merge_hook_config_nondestructive,
+        merge_mcp_config_nondestructive,
+    )
+
+    # 1. 0-byte and whitespace-only JSON files must not crash merge helpers
+    empty_mcp = tmp_path / "mcp_config.json"
+    empty_mcp.write_text("", encoding="utf-8")
+    merged_mcp = merge_mcp_config_nondestructive(
+        empty_mcp,
+        server_name="ai-sdlc-unified-mcp",
+        mcp_url="https://example.run.app/mcp",
+        ide="antigravity",
+        bridge_script_arg="/opt/mcp_oidc_bridge.py",
+    )
+    assert "ai-sdlc-unified-mcp" in merged_mcp["mcpServers"]
+
+    ws_hooks = tmp_path / "hooks.json"
+    ws_hooks.write_text("   \n\t  \n", encoding="utf-8")
+    merged_hooks = merge_hook_config_nondestructive(
+        ws_hooks,
+        hook_script_command="python3 /opt/policy_guard.py",
+        ide="antigravity",
+    )
+    assert merged_hooks["ai-sdlc-policy-guard"]["enabled"] is True
+
+    # 2. Importing distribution.hub_sync must NOT require cryptography or yaml (pure stdlib fresh laptop)
+    probe_code = (
+        "import sys\n"
+        "sys.modules['cryptography'] = None\n"
+        "sys.modules['yaml'] = None\n"
+        "import distribution.hub_sync as hs\n"
+        "assert callable(hs.hydrate_workspace)\n"
+        "print('PURE_STDLIB_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(TOOLKIT_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"hub_sync failed without cryptography/yaml: {proc.stderr}"
+    assert "PURE_STDLIB_OK" in proc.stdout
