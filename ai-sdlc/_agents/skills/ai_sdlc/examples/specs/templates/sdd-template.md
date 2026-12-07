@@ -5,9 +5,27 @@ spec_kind: FEATURE
 workload_type: Hybrid
 lifecycle_status: DRAFT
 owner_id: team-owner
-services: [svc-example-api]
-apis: [example-v1]                # Strings or objects: [{id, service_id, method, path, version, is_public, latency_budget_ms, criticality}]
-calls_apis: []                    # Optional upstream calls: [{service_id, api_id, call_mode, criticality}] (powers analyze_blast_radius)
+owner_email: team-owner@your-org.com    # Real team email (upgrades @example.invalid placeholder in Spanner Owners)
+services: [svc-example-gateway, svc-example-api]
+apis:                                   # Prefer rich objects with explicit service_id, method & path (strings also supported)
+  - id: example-v1
+    service_id: svc-example-gateway
+    method: POST
+    path: /api/v1/example
+    version: v1
+    is_public: false
+    latency_budget_ms: 500
+    criticality: HIGH
+calls_apis:                             # Upstream service -> API edges (powers analyze_blast_radius)
+  - service_id: svc-example-api
+    api_id: example-v1
+    call_mode: SYNC_HTTP
+    criticality: HIGH
+depends_on:                             # Service -> Service dependency edges (populates ServiceDependsOnService)
+  - source_service_id: svc-example-gateway
+    target_service_id: svc-example-api
+    dependency_type: SYNC_RPC
+adrs: []                                # Approved/proposed ADR IDs governing this spec's APIs (populates AdrGovernsApi)
 requirements: [WAF-01, WAF-02, SAIF-PIJ, SAIF-RAC]
 ---
 

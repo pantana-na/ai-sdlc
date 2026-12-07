@@ -400,3 +400,94 @@ def test_pbt_multi_branch_keys_never_collide_and_orphan_pruning_preserves_other_
         assert "chk-main-1" not in orphans and "chk-main-2" not in orphans
 
     _prop()
+
+
+def test_depends_on_adr_governs_api_and_owner_email_parsing_and_pbt() -> None:
+    from hypothesis import given
+    from hypothesis import strategies as st
+
+    from spanner.sync.spanner_sync import (
+        _normalize_adr_governs_api,
+        _normalize_depends_on,
+        _normalize_owner_email,
+        build_spec_bundle,
+    )
+
+    spec_md = (
+        "---\n"
+        "spec_id: SPEC-20261207-NEW-APP\n"
+        "repo: org/new-app\n"
+        "owner_id: team-new-app\n"
+        "owner_email: platform-new-app@corp.org\n"
+        "services: [svc-new-gateway, svc-new-worker]\n"
+        "apis:\n"
+        "  - id: new-app-rest-v1\n"
+        "    service_id: svc-new-gateway\n"
+        "    method: POST\n"
+        "    path: /api/v1/jobs\n"
+        "  - id: new-app-ws-v1\n"
+        "    service_id: svc-new-gateway\n"
+        "    method: GET\n"
+        "    path: /ws/v1/jobs\n"
+        "depends_on:\n"
+        "  - source_service_id: svc-new-gateway\n"
+        "    target_service_id: svc-new-worker\n"
+        "    dependency_type: SYNC_RPC\n"
+        "  - source_service_id: svc-new-gateway\n"
+        "    target_service_id: svc-new-gateway\n"
+        "adrs:\n"
+        "  - ADR-20261207-01\n"
+        "  - id: ADR-20261207-02\n"
+        "    apis: [new-app-ws-v1]\n"
+        "---\n"
+        "# New App\n\n## Architecture\nGateway delegates to Worker.\n"
+    )
+    bundle = build_spec_bundle(
+        [{"path": "specs/features/SPEC-20261207-NEW-APP.md", "content": spec_md}],
+        default_repo="org/new-app",
+        branch="main",
+    )
+    assert bundle.owner_emails == {"team-new-app": "platform-new-app@corp.org"}
+    # Self-loop filtered out; valid edge preserved
+    assert bundle.service_depends_on_service == [
+        {
+            "source_service_id": "svc-new-gateway",
+            "target_service_id": "svc-new-worker",
+            "dependency_type": "SYNC_RPC",
+        }
+    ]
+    assert bundle.adr_governs_api == [
+        {"adr_id": "ADR-20261207-01", "api_id": "new-app-rest-v1"},
+        {"adr_id": "ADR-20261207-01", "api_id": "new-app-ws-v1"},
+        {"adr_id": "ADR-20261207-02", "api_id": "new-app-ws-v1"},
+    ]
+    # Placeholder email rejected
+    assert _normalize_owner_email("team@example.invalid") == ""
+    assert _normalize_owner_email("not-an-email") == ""
+    assert _normalize_owner_email("eng@acme.org") == "eng@acme.org"
+
+    svc_st = st.from_regex(r"svc-[a-z]{2,8}", fullmatch=True)
+    adr_st = st.from_regex(r"ADR-[0-9]{4,8}", fullmatch=True)
+    api_st = st.from_regex(r"api-[a-z]{2,8}-v1", fullmatch=True)
+
+    @given(
+        src=svc_st,
+        dst=svc_st,
+        adrs=st.lists(adr_st, min_size=1, max_size=4),
+        apis=st.lists(api_st, min_size=1, max_size=4),
+    )
+    def _prop(src: str, dst: str, adrs: list[str], apis: list[str]) -> None:
+        deps = _normalize_depends_on(
+            [{"from": src, "to": dst}, {"from": src, "to": src}],
+            default_service_id=src,
+        )
+        assert all(d["source_service_id"] != d["target_service_id"] for d in deps)
+        if src == dst:
+            assert deps == []
+        else:
+            assert len(deps) == 1
+
+        adr_edges = _normalize_adr_governs_api(adrs, spec_api_ids=apis)
+        assert len(adr_edges) == len(set(adrs)) * len(set(apis))
+
+    _prop()

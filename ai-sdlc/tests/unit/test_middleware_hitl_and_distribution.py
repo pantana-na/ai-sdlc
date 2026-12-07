@@ -852,3 +852,86 @@ def test_specs_sync_multi_branch_apis_edges_docs_and_branch_delete_endpoints(mon
 
     del_main = client.delete("/v1/specs/branch?repo=org/world-sim&branch=main", headers=auth)
     assert del_main.status_code == 400
+
+
+def test_hitl_approval_promotes_adr_status_and_specs_sync_reports_depends_on_and_adrs(monkeypatch) -> None:
+    import services.hitl_policy_gate.app as hitl_mod
+    import services.marketplace_middleware.app as mw_mod
+
+    monkeypatch.delenv("SPANNER_INSTANCE", raising=False)
+    monkeypatch.delenv("MODEL_ARMOR_TEMPLATE_ID", raising=False)
+    monkeypatch.setenv("TOOLKIT_PROFILE", "standard")
+    monkeypatch.setenv("AI_SDLC_ENV", "nonprod")
+    hitl_mod._IDEMPOTENCY_STORE.clear()
+    hitl_mod._PROPOSAL_STORE.clear()
+    hitl_mod._APPROVAL_STORE.clear()
+    hitl_mod._ADR_STATUS_STORE.clear()
+
+    # 1. Approving an ADR_PROPOSAL automatically promotes ADR lifecycle status -> ACCEPTED
+    sha = "a" * 64
+    hitl_mod._PROPOSAL_STORE["ADR-990001"] = {
+        "proposal_id": "ADR-990001",
+        "gate_stage": "ADR_PROPOSAL",
+        "payload_sha256": sha,
+        "proposer_email": "dev@example.org",
+        "repo": "org/new-app",
+    }
+    adr_resp = hitl_mod._execute_approval(
+        proposal_id="ADR-990001",
+        payload_sha256=sha,
+        approver_email="architect@example.org",
+        idem_key="idem-adr-990001-approve",
+        ttl_seconds=3600,
+    )
+    assert adr_resp["status"] == "APPROVED"
+    assert adr_resp["adr_promoted"] is True
+    assert hitl_mod._ADR_STATUS_STORE["ADR-990001"] == "ACCEPTED"
+
+    # Non-ADR phase gate does not promote an ADR
+    gate_resp = hitl_mod._execute_approval(
+        proposal_id="GATE1-NEW-APP",
+        payload_sha256="b" * 64,
+        approver_email="architect@example.org",
+        idem_key="idem-gate1-new-app-ok",
+        ttl_seconds=3600,
+    )
+    assert gate_resp["status"] == "APPROVED"
+    assert gate_resp["adr_promoted"] is False
+
+    # 2. POST /v1/specs/sync dry-run reports ServiceDependsOnService & AdrGovernsApi counts
+    mw_client = TestClient(mw_mod.app)
+    auth = {"Authorization": "Bearer verified-oidc-test-token-12345"}
+    sync_resp = mw_client.post(
+        "/v1/specs/sync",
+        headers=auth,
+        json={
+            "repo": "org/new-app",
+            "branch": "main",
+            "files": [
+                {
+                    "path": "specs/features/SPEC-20261207-NEW.md",
+                    "content": (
+                        "---\n"
+                        "spec_id: SPEC-20261207-NEW\n"
+                        "owner_id: team-new\n"
+                        "owner_email: team-new@corp.org\n"
+                        "services: [svc-gw, svc-worker]\n"
+                        "apis:\n"
+                        "  - id: new-rest-v1\n"
+                        "    service_id: svc-gw\n"
+                        "    method: POST\n"
+                        "    path: /api/v1/new\n"
+                        "depends_on:\n"
+                        "  - source_service_id: svc-gw\n"
+                        "    target_service_id: svc-worker\n"
+                        "adrs: [ADR-990001]\n"
+                        "---\n# New\n## Body\nFresh project spec.\n"
+                    ),
+                }
+            ],
+        },
+    )
+    assert sync_resp.status_code == 200
+    counts = sync_resp.json()["counts"]
+    assert counts["ServiceDependsOnService"] == 1
+    assert counts["AdrGovernsApi"] == 1

@@ -215,7 +215,7 @@ curl -s -o /dev/null -w "Unauthenticated HTTP %{http_code}\n" "${LIVE_MW_URL}/mc
 ## 5. Local Verification & Zero-Residual Teardown Audit
 ```bash
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/pytest -v                         # 66 Deterministic Unit + Hypothesis PBT tests
+.venv/bin/pytest -v                         # 68 Deterministic Unit + Hypothesis PBT tests
 .venv/bin/ruff check .                      # Static quality check (0 errors)
 ./scripts/verify_zero_residual.sh --env nonprod --project "${PROJECT_ID}" --region "${REGION}"
 ```

@@ -65,8 +65,11 @@ class SyncPayload:
     spec_defines_service: list[dict[str, Any]] = field(default_factory=list)
     chunk_entity_mentions: list[dict[str, Any]] = field(default_factory=list)
     service_calls_api: list[dict[str, Any]] = field(default_factory=list)
+    service_depends_on_service: list[dict[str, Any]] = field(default_factory=list)
+    adr_governs_api: list[dict[str, Any]] = field(default_factory=list)
     req_applies_to_service: list[dict[str, Any]] = field(default_factory=list)
     req_applies_to_api: list[dict[str, Any]] = field(default_factory=list)
+    owner_emails: dict[str, str] = field(default_factory=dict)
 
     def content_digest(self) -> str:
         raw = json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -226,6 +229,93 @@ def _normalize_calls_apis(
                 "criticality": str(item.get("criticality") or "MEDIUM").strip().upper()[:32],
             }
     return [edges[k] for k in sorted(edges.keys())]
+
+
+def _normalize_depends_on(
+    raw_deps: Any,
+    *,
+    default_service_id: str,
+) -> list[dict[str, Any]]:
+    """Parse `depends_on:` frontmatter into `ServiceDependsOnService` edge dicts."""
+    if raw_deps is None:
+        return []
+    entries = (
+        [raw_deps]
+        if isinstance(raw_deps, (str, dict))
+        else list(raw_deps)
+        if isinstance(raw_deps, (list, tuple))
+        else []
+    )
+    edges: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in entries:
+        if isinstance(item, str):
+            dst = item.strip()[:64]
+            src = default_service_id.strip()[:64]
+            if not src or not dst or src == dst:
+                continue
+            edges[(src, dst)] = {
+                "source_service_id": src,
+                "target_service_id": dst,
+                "dependency_type": "SYNC_RPC",
+            }
+        elif isinstance(item, dict):
+            src = str(
+                item.get("source_service_id") or item.get("service_id") or item.get("from") or default_service_id
+            ).strip()[:64]
+            dst = str(item.get("target_service_id") or item.get("to") or item.get("target") or "").strip()[:64]
+            if not src or not dst or src == dst:
+                continue
+            dep_type = str(item.get("dependency_type") or item.get("type") or "SYNC_RPC").strip().upper()[:32]
+            edges[(src, dst)] = {
+                "source_service_id": src,
+                "target_service_id": dst,
+                "dependency_type": dep_type or "SYNC_RPC",
+            }
+    return [edges[k] for k in sorted(edges.keys())]
+
+
+def _normalize_adr_governs_api(
+    raw_adrs: Any,
+    *,
+    spec_api_ids: list[str],
+) -> list[dict[str, Any]]:
+    """Parse `adrs:` frontmatter into `AdrGovernsApi` edge dicts."""
+    if raw_adrs is None:
+        return []
+    entries = (
+        [raw_adrs]
+        if isinstance(raw_adrs, (str, dict))
+        else list(raw_adrs)
+        if isinstance(raw_adrs, (list, tuple))
+        else []
+    )
+    edges: set[tuple[str, str]] = set()
+    for item in entries:
+        if isinstance(item, str):
+            adr_id = item.strip()[:64]
+            if not adr_id:
+                continue
+            for aid in spec_api_ids:
+                edges.add((adr_id, aid[:64]))
+        elif isinstance(item, dict):
+            adr_id = str(item.get("adr_id") or item.get("id") or "").strip()[:64]
+            if not adr_id:
+                continue
+            explicit_apis = _normalize_string_list(item.get("apis"))
+            target_apis = explicit_apis if explicit_apis else spec_api_ids
+            for aid in target_apis:
+                edges.add((adr_id, aid[:64]))
+    return [{"adr_id": adr_id, "api_id": aid} for adr_id, aid in sorted(edges)]
+
+
+def _normalize_owner_email(raw_email: Any) -> str:
+    """Validate optional `owner_email:` frontmatter value (rejecting placeholder domains)."""
+    email = str(raw_email or "").strip()[:256]
+    if not email or "@" not in email or " " in email:
+        return ""
+    if email.lower().endswith("@example.invalid"):
+        return ""
+    return email
 
 
 def classify_spec_path(path_str: str, *, include_docs: bool = False) -> tuple[str, str] | None:
@@ -424,6 +514,9 @@ class ParsedSpecsBundle:
     service_calls_api: list[dict[str, Any]]
     req_applies_to_service: list[dict[str, Any]]
     req_applies_to_api: list[dict[str, Any]]
+    service_depends_on_service: list[dict[str, Any]] = field(default_factory=list)
+    adr_governs_api: list[dict[str, Any]] = field(default_factory=list)
+    owner_emails: dict[str, str] = field(default_factory=dict)
 
 
 def build_spec_bundle(
@@ -441,8 +534,11 @@ def build_spec_bundle(
     apis_by_id: dict[str, dict[str, Any]] = {}
     spec_svc_edges: set[tuple[str, str]] = set()
     calls_api_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    depends_on_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    adr_api_edges: set[tuple[str, str]] = set()
     req_svc_edges: set[tuple[str, str]] = set()
     req_api_edges: set[tuple[str, str]] = set()
+    owner_emails: dict[str, str] = {}
     mentions_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     norm_branch = normalize_branch(branch)
@@ -517,6 +613,9 @@ def build_spec_bundle(
 
         owner_id_raw = str(fm.get("owner_id") or "").strip()
         owner_id = owner_id_raw[:64] if owner_id_raw else None
+        owner_email_val = _normalize_owner_email(fm.get("owner_email"))
+        if owner_email_val:
+            owner_emails[owner_id or "team-spec-catalog"] = owner_email_val
         title = str(fm.get("title") or _extract_first_h1(body, raw_spec_id)).strip()[:512]
 
         default_svc = fm_services[0] if fm_services else (
@@ -531,6 +630,8 @@ def build_spec_bundle(
         )
         api_ids = [a["api_id"] for a in parsed_apis]
         parsed_calls = _normalize_calls_apis(fm.get("calls_apis"), default_service_id=default_svc)
+        parsed_deps = _normalize_depends_on(fm.get("depends_on"), default_service_id=default_svc)
+        parsed_adr_apis = _normalize_adr_governs_api(fm.get("adrs"), spec_api_ids=api_ids)
 
         specs_by_id[spec_id] = {
             "spec_id": spec_id,
@@ -552,6 +653,10 @@ def build_spec_bundle(
             apis_by_id[api_rec["api_id"]] = api_rec
         for call_edge in parsed_calls:
             calls_api_by_key[(call_edge["service_id"], call_edge["api_id"])] = call_edge
+        for dep_edge in parsed_deps:
+            depends_on_by_key[(dep_edge["source_service_id"], dep_edge["target_service_id"])] = dep_edge
+        for adr_edge in parsed_adr_apis:
+            adr_api_edges.add((adr_edge["adr_id"], adr_edge["api_id"]))
         for req_id in fm_reqs:
             clean_req = req_id[:64]
             for svc_id in fm_services:
@@ -590,6 +695,9 @@ def build_spec_bundle(
         service_calls_api=[calls_api_by_key[k] for k in sorted(calls_api_by_key.keys())],
         req_applies_to_service=[{"req_id": r, "service_id": s} for r, s in sorted(req_svc_edges)],
         req_applies_to_api=[{"req_id": r, "api_id": a} for r, a in sorted(req_api_edges)],
+        service_depends_on_service=[depends_on_by_key[k] for k in sorted(depends_on_by_key.keys())],
+        adr_governs_api=[{"adr_id": adr_id, "api_id": aid} for adr_id, aid in sorted(adr_api_edges)],
+        owner_emails=dict(sorted(owner_emails.items())),
     )
 
 
@@ -811,8 +919,11 @@ def build_sync_payload(
     spec_defines_service: list[dict[str, Any]] = []
     chunk_entity_mentions: list[dict[str, Any]] = []
     service_calls_api: list[dict[str, Any]] = []
+    service_depends_on_service: list[dict[str, Any]] = []
+    adr_governs_api: list[dict[str, Any]] = []
     req_applies_to_service: list[dict[str, Any]] = []
     req_applies_to_api: list[dict[str, Any]] = []
+    owner_emails: dict[str, str] = {}
 
     if specs_dir and specs_dir.exists():
         spec_files: list[dict[str, str]] = []
@@ -835,8 +946,11 @@ def build_sync_payload(
         spec_defines_service = bundle.spec_defines_service
         chunk_entity_mentions = bundle.chunk_entity_mentions
         service_calls_api = bundle.service_calls_api
+        service_depends_on_service = bundle.service_depends_on_service
+        adr_governs_api = bundle.adr_governs_api
         req_applies_to_service = bundle.req_applies_to_service
         req_applies_to_api = bundle.req_applies_to_api
+        owner_emails = bundle.owner_emails
 
         catalog_api_ids = {a["api_id"] for a in apis}
         for spec_api in bundle.apis:
@@ -854,8 +968,11 @@ def build_sync_payload(
         spec_defines_service=spec_defines_service,
         chunk_entity_mentions=chunk_entity_mentions,
         service_calls_api=service_calls_api,
+        service_depends_on_service=service_depends_on_service,
+        adr_governs_api=adr_governs_api,
         req_applies_to_service=req_applies_to_service,
         req_applies_to_api=req_applies_to_api,
+        owner_emails=owner_emails,
     )
 
 
@@ -1022,6 +1139,8 @@ def apply_payload_to_spanner(
     referenced_services: set[str] = {e["service_id"] for e in payload.spec_defines_service}
     referenced_services.update(a["service_id"] for a in payload.apis)
     referenced_services.update(e["service_id"] for e in payload.service_calls_api)
+    referenced_services.update(e["source_service_id"] for e in payload.service_depends_on_service)
+    referenced_services.update(e["target_service_id"] for e in payload.service_depends_on_service)
     referenced_services.update(e["service_id"] for e in payload.req_applies_to_service)
 
     known_service_domains: dict[str, str] = {s["service_id"]: str(s.get("domain", "")) for s in payload.services}
@@ -1060,29 +1179,37 @@ def apply_payload_to_spanner(
             }
         )
 
-    existing_owners: set[str] = {o["owner_id"] for o in payload.owners}
+    existing_owner_emails: dict[str, str] = {o["owner_id"]: str(o.get("email", "")) for o in payload.owners}
     auto_owners: list[dict[str, Any]] = []
-    if auto_owner_ids:
+    owner_email_upgrades: list[tuple[str, str]] = []
+    candidate_owner_ids = auto_owner_ids | set(payload.owner_emails.keys())
+    if candidate_owner_ids:
         with database.snapshot() as snap:
-            for (oid,) in snap.execute_sql(
-                "SELECT owner_id FROM Owners WHERE owner_id IN UNNEST(@oids)",
-                params={"oids": sorted(auto_owner_ids)},
+            for oid, cur_email in snap.execute_sql(
+                "SELECT owner_id, email FROM Owners WHERE owner_id IN UNNEST(@oids)",
+                params={"oids": sorted(candidate_owner_ids)},
                 param_types={"oids": spanner.param_types.Array(spanner.param_types.STRING)},
             ):
-                existing_owners.add(str(oid))
-        for oid in sorted(auto_owner_ids - existing_owners):
+                existing_owner_emails[str(oid)] = str(cur_email or "")
+        for oid in sorted(auto_owner_ids - set(existing_owner_emails.keys())):
+            resolved_email = payload.owner_emails.get(oid) or f"{oid}@example.invalid"
             auto_owners.append(
                 {
                     "owner_id": oid,
                     "team_name": oid,
                     "org_unit": "Engineering",
                     "slack_channel": f"#{oid}",
-                    "email": f"{oid}@example.invalid",
+                    "email": resolved_email,
                     "oncall_pager": f"oncall-{oid}@example.invalid",
                     "clearance_tier": "STANDARD",
                     "escalation_lead": oid,
                 }
             )
+        for oid, new_email in sorted(payload.owner_emails.items()):
+            if oid in existing_owner_emails:
+                cur = existing_owner_emails[oid].strip().lower()
+                if (not cur or cur.endswith("@example.invalid")) and new_email:
+                    owner_email_upgrades.append((oid, new_email))
 
     referenced_apis: set[str] = {a["api_id"] for a in payload.apis}
     referenced_apis.update(e["api_id"] for e in payload.service_calls_api)
@@ -1148,6 +1275,20 @@ def apply_payload_to_spanner(
         e for e in payload.req_applies_to_api if e["req_id"] in valid_reqs and e["api_id"] in known_api_ids
     ]
 
+    candidate_adrs = sorted({e["adr_id"] for e in payload.adr_governs_api})
+    valid_adrs: set[str] = set()
+    if candidate_adrs:
+        with database.snapshot() as snap:
+            for (aid,) in snap.execute_sql(
+                "SELECT adr_id FROM Adrs WHERE adr_id IN UNNEST(@aids)",
+                params={"aids": candidate_adrs},
+                param_types={"aids": spanner.param_types.Array(spanner.param_types.STRING)},
+            ):
+                valid_adrs.add(str(aid))
+    valid_adr_api_edges = [
+        e for e in payload.adr_governs_api if e["adr_id"] in valid_adrs and e["api_id"] in known_api_ids
+    ]
+
     # 4. Atomic Read-Write Transaction: prune orphans + upsert nodes + edges + mentions
     def _txn(transaction: Any) -> None:
         if payload.requirements:
@@ -1210,6 +1351,15 @@ def apply_payload_to_spanner(
                 ],
             )
             counts["Owners"] = len(all_owners)
+
+        for oid, new_email in owner_email_upgrades:
+            transaction.execute_update(
+                "UPDATE Owners SET email = @email, updated_at = PENDING_COMMIT_TIMESTAMP() WHERE owner_id = @oid",
+                params={"oid": oid, "email": new_email},
+                param_types={"oid": spanner.param_types.STRING, "email": spanner.param_types.STRING},
+            )
+        if owner_email_upgrades:
+            counts["OwnersEmailUpgraded"] = len(owner_email_upgrades)
 
         all_services = list(payload.services) + auto_services
         if all_services:
@@ -1297,6 +1447,29 @@ def apply_payload_to_spanner(
                 ],
             )
         counts["ServiceCallsApi"] = len(payload.service_calls_api)
+
+        if payload.service_depends_on_service:
+            transaction.insert_or_update(
+                table="ServiceDependsOnService",
+                columns=("source_service_id", "target_service_id", "dependency_type"),
+                values=[
+                    (
+                        e["source_service_id"],
+                        e["target_service_id"],
+                        e.get("dependency_type", "SYNC_RPC"),
+                    )
+                    for e in payload.service_depends_on_service
+                ],
+            )
+        counts["ServiceDependsOnService"] = len(payload.service_depends_on_service)
+
+        if valid_adr_api_edges:
+            transaction.insert_or_update(
+                table="AdrGovernsApi",
+                columns=("adr_id", "api_id"),
+                values=[(e["adr_id"], e["api_id"]) for e in valid_adr_api_edges],
+            )
+        counts["AdrGovernsApi"] = len(valid_adr_api_edges)
 
         if valid_req_svc_edges:
             transaction.insert_or_update(
@@ -1535,8 +1708,11 @@ def sync_spec_files_to_spanner(
         spec_defines_service=bundle.spec_defines_service,
         chunk_entity_mentions=bundle.chunk_entity_mentions,
         service_calls_api=bundle.service_calls_api,
+        service_depends_on_service=bundle.service_depends_on_service,
+        adr_governs_api=bundle.adr_governs_api,
         req_applies_to_service=bundle.req_applies_to_service,
         req_applies_to_api=bundle.req_applies_to_api,
+        owner_emails=bundle.owner_emails,
     )
     counts = apply_payload_to_spanner(
         payload,

@@ -974,6 +974,8 @@ async def sync_specs_endpoint(
                 "Apis": len(bundle.apis),
                 "SpecDefinesService": len(bundle.spec_defines_service),
                 "ServiceCallsApi": len(bundle.service_calls_api),
+                "ServiceDependsOnService": len(bundle.service_depends_on_service),
+                "AdrGovernsApi": len(bundle.adr_governs_api),
                 "ReqAppliesToService": len(bundle.req_applies_to_service),
                 "ReqAppliesToApi": len(bundle.req_applies_to_api),
                 "ChunkEntityMentions": len(bundle.chunk_entity_mentions),

@@ -50,6 +50,7 @@ _EPHEMERAL_RUNTIME_KEY: bytes = secrets.token_bytes(32)
 _IDEMPOTENCY_STORE: dict[str, tuple[str, dict[str, Any]]] = {}
 _PROPOSAL_STORE: dict[str, dict[str, Any]] = {}
 _APPROVAL_STORE: dict[str, dict[str, Any]] = {}
+_ADR_STATUS_STORE: dict[str, str] = {}
 
 
 def _signing_secret() -> bytes:
@@ -158,18 +159,46 @@ def _persist_proposal_spanner(record: dict[str, Any]) -> None:
         )
 
 
-def _persist_approval_spanner(idem_key: str, record: dict[str, Any]) -> None:
+def _persist_approval_spanner(idem_key: str, record: dict[str, Any]) -> bool:
+    """Persist `HITL_APPROVAL` and atomically promote matching `Adrs.lifecycle_status` -> `'ACCEPTED'`."""
     db = _spanner_db()
+    proposal_id = str(record["proposal_id"])
     if db is None:
         _IDEMPOTENCY_STORE[idem_key] = (record["payload_sha256"], record)
-        _APPROVAL_STORE[record["proposal_id"]] = record
-        return
+        _APPROVAL_STORE[proposal_id] = record
+        is_adr = record.get("gate_stage") == "ADR_PROPOSAL" or proposal_id.upper().startswith("ADR-")
+        if is_adr:
+            _ADR_STATUS_STORE[proposal_id] = "ACCEPTED"
+            return True
+        return False
 
     from google.cloud import spanner
 
     event_id = f"hitl-{uuid.uuid4().hex[:24]}"
-    with db.batch() as batch:
-        batch.insert(
+    adr_promoted = False
+
+    def _txn(transaction: Any) -> None:
+        nonlocal adr_promoted
+        adr_promoted = False
+        existing_adrs = list(
+            transaction.execute_sql(
+                "SELECT lifecycle_status FROM Adrs WHERE adr_id = @aid",
+                params={"aid": proposal_id},
+                param_types={"aid": spanner.param_types.STRING},
+            )
+        )
+        if existing_adrs:
+            cur_status = str(existing_adrs[0][0] or "").upper()
+            if cur_status != "ACCEPTED":
+                transaction.execute_update(
+                    "UPDATE Adrs SET lifecycle_status = 'ACCEPTED', updated_at = PENDING_COMMIT_TIMESTAMP() "
+                    "WHERE adr_id = @aid",
+                    params={"aid": proposal_id},
+                    param_types={"aid": spanner.param_types.STRING},
+                )
+                adr_promoted = True
+        record["adr_promoted"] = adr_promoted
+        transaction.insert(
             table="AuditEvents",
             columns=(
                 "event_id",
@@ -186,12 +215,15 @@ def _persist_approval_spanner(idem_key: str, record: dict[str, Any]) -> None:
                     spanner.COMMIT_TIMESTAMP,
                     record["approver_email"],
                     "HITL_APPROVAL",
-                    record["proposal_id"],
+                    proposal_id,
                     idem_key,
                     json.dumps(record, sort_keys=True),
                 )
             ],
         )
+
+    db.run_in_transaction(_txn)
+    return adr_promoted
 
 
 def _lookup_proposal_and_approval(proposal_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -288,7 +320,7 @@ def _execute_approval(
 
     proposal_rec, _ = _lookup_proposal_and_approval(proposal_id)
     proposer_email = ""
-    gate_stage = "ADR_PROPOSAL"
+    gate_stage = "ADR_PROPOSAL" if proposal_id.upper().startswith("ADR-") else "PHASE_GATE"
     repo = ""
     if proposal_rec is not None:
         proposer_email = str(proposal_rec.get("proposer_email") or "").strip()
@@ -327,8 +359,9 @@ def _execute_approval(
         "status": "APPROVED",
         "four_eyes_enforced": _requires_four_eyes(),
         "persisted_in_spanner": bool(os.getenv("SPANNER_INSTANCE")),
+        "adr_promoted": False,
     }
-    _persist_approval_spanner(idem_key, resp)
+    resp["adr_promoted"] = _persist_approval_spanner(idem_key, resp)
     return resp
 
 
