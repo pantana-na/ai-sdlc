@@ -33,6 +33,12 @@ MAX_ARCHIVE_DEPTH = 8
 KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 WORKSTATION_PATH_RE = re.compile(r"(/usr/local/google/home/|/Users/[A-Za-z0-9._-]+/|C:\\Users\\)")
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+DEPRECATED_LEGACY_RULE_NAMES: tuple[str, ...] = (
+    "ai_sdlc_and_sdd_standards.md",
+    "google_adk_and_agent_runtime.md",
+    "devops_security_and_quality_standards.md",
+)
+DEPRECATED_RULE_RE = re.compile("|".join(re.escape(name) for name in DEPRECATED_LEGACY_RULE_NAMES))
 FIXED_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
 
 
@@ -83,6 +89,19 @@ def lint_skill_dir(skill_dir: Path) -> list[str]:
         resolved = (skill_dir / target).resolve()
         if not resolved.exists() and not any(seg in target for seg in ("specs/", "docs/", ".env")):
             errors.append(f"{skill_dir.name}: broken relative link '{raw_target}'")
+
+    # Verify no file inside the skill directory references removed legacy rule filenames
+    for fpath in sorted(p for p in skill_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+        if fpath.suffix.lower() not in {".md", ".html", ".txt", ".yaml", ".yml", ".json"}:
+            continue
+        fcontent = fpath.read_text(encoding="utf-8", errors="ignore")
+        match = DEPRECATED_RULE_RE.search(fcontent)
+        if match:
+            rel_path = fpath.relative_to(skill_dir).as_posix()
+            errors.append(
+                f"{skill_dir.name}/{rel_path}: references removed legacy rule '{match.group(0)}' "
+                "(use core_sdlc_and_safety_constitution.md + Spanner MCP)"
+            )
 
     return errors
 

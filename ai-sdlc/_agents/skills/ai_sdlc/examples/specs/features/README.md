@@ -1,6 +1,6 @@
 # Feature Specifications (`specs/features/`)
 
-This directory contains formal **Enterprise Solution Design & Feature Specifications** authored prior to implementation using [`specs/templates/sdd-template.md`](../templates/sdd-template.md) under [`_agents/rules/ai_sdlc_and_sdd_standards.md`](../../_agents/rules/ai_sdlc_and_sdd_standards.md).
+This directory contains formal **Enterprise Solution Design & Feature Specifications** authored prior to implementation using [`specs/templates/sdd-template.md`](../templates/sdd-template.md) under [`_agents/rules/core_sdlc_and_safety_constitution.md`](../../_agents/rules/core_sdlc_and_safety_constitution.md) and the live Cloud Spanner MCP policy store (`query_governing_policies`).
 
 ## Workload Modes (`Regular App` vs. `AI Agent` / `Hybrid`)
 - **`Regular App`:** Standard web, REST/gRPC API, microservice, or data pipeline workloads on `cloud_run` / GCP native services. Omit or mark `N/A` all **`[AI-Agent Only]`** subsections; enforces **Google Cloud WAF (6 Pillars)** and **Rules 1–10 & Rule 13**.

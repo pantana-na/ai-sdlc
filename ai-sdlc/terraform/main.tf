@@ -318,7 +318,7 @@ resource "google_cloud_run_v2_service" "mcp_toolbox_persona" {
   location            = var.gcp_region
   labels              = var.labels
   deletion_protection = var.environment == "prod"
-  ingress             = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+  ingress             = local.enable_alb_waf ? "INGRESS_TRAFFIC_INTERNAL_ONLY" : "INGRESS_TRAFFIC_ALL"
 
   template {
     service_account = google_service_account.mcp_persona_sa[each.key].email

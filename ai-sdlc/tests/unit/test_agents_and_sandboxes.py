@@ -128,3 +128,45 @@ def test_thinking_levels_and_eval_judge_env_wiring(monkeypatch) -> None:
     monkeypatch.setenv("THINKING_LEVEL_EVAL", "HIGH")
     judge = resolve_eval_judge_config()
     assert judge == {"model": "gemini-4-neon", "thinking_level": "HIGH"}
+
+
+def test_security_codemender_active_when_cli_disabled_and_curator_proposes_trackable_adr(monkeypatch) -> None:
+    import json
+
+    from agents.adk_runtime import delegate_coding_sandbox, spanner_propose_adr_draft
+
+    # Even with enable_codemender=False, security_codemender stays registered in read-only audit mode (zero 404)
+    roster_disabled = build_agent_roster(enable_codemender=False)
+    assert "security_codemender" in roster_disabled
+    assert roster_disabled["security_codemender"].iam_privilege == "SPANNER_READ_ONLY_AUDIT"
+    assert roster_disabled["security_codemender"].sandbox_template is None
+
+    # sdd_curator's spanner_propose_adr_draft returns deterministic trackable proposal_id + payload_sha256
+    monkeypatch.delenv("SPANNER_INSTANCE", raising=False)
+    monkeypatch.setenv("ENABLE_SPANNER_DUAL_PATH_WRITE", "true")
+    raw = spanner_propose_adr_draft(
+        adr_id="ADR-042",
+        title="Enforce Per-Persona MCP Toolboxes",
+        summary="Route Spanner queries through persona-sliced Cloud Run MCP Toolboxes with OIDC.",
+    )
+    res = json.loads(raw)
+    assert res["proposal_id"] == "ADR-042"
+    assert res["status"] == "PROPOSED_AWAITING_HITL"
+    assert len(res["payload_sha256"]) == 64
+
+    # Dual-path write disabled cleanly yields PROPOSED_GIT_PR_ONLY
+    monkeypatch.setenv("ENABLE_SPANNER_DUAL_PATH_WRITE", "false")
+    res_pr = json.loads(
+        spanner_propose_adr_draft(
+            title="Git Only ADR",
+            summary="No Spanner write when ENABLE_SPANNER_DUAL_PATH_WRITE=false.",
+        )
+    )
+    assert res_pr["status"] == "PROPOSED_GIT_PR_ONLY"
+    assert res_pr["proposal_id"].startswith("ADR-")
+    assert res_pr["persisted_in_spanner"] is False
+
+    # Sandbox delegator returns typed plan-only status when CODING_SANDBOX_URL is unset
+    monkeypatch.delenv("CODING_SANDBOX_URL", raising=False)
+    sbx = json.loads(delegate_coding_sandbox(["pytest", "-q"]))
+    assert sbx["status"] == "SANDBOX_NOT_DEPLOYED_PLAN_ONLY"

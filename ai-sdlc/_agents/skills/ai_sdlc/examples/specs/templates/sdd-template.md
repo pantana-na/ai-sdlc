@@ -103,7 +103,7 @@ sequenceDiagram
 | **Target Runtime** | **Google Cloud Run (`cloud_run`)** + Managed GCP Data Services | **Gemini Enterprise Agent Platform (`agent_runtime`)** |
 | **Compute & Sizing** | Stateless non-root containers, CPU/memory bounds, `min-instances` (`0` in `nonprod`), co-located **`High CFE %`** (`Low CO2`) region | Managed ADK runtime co-located in the same GCP region |
 | **`[AI-Agent Only]` Model Selection** | `N/A (Deterministic Application)` | Pinned model IDs (`gemini-2.5-flash-001` / `gemini-2.5-pro-001`); Vertex AI Provisioned Throughput (GSUs) + PayGo spillover |
-| **Deployment & Governance** | Cloud Build (`cloudbuild.yaml` + SLSA Level 3 / Binary Auth) + Terraform Infrastructure Manager ([`devops_security_and_quality_standards.md`](../../_agents/rules/devops_security_and_quality_standards.md)) | `agents-cli deploy --deployment-target agent_runtime` inside VPC-SC + CMEK ([`google_adk_and_agent_runtime.md`](../../_agents/rules/google_adk_and_agent_runtime.md)) |
+| **Deployment & Governance** | Cloud Build (`cloudbuild.yaml` + SLSA Level 3 / Binary Auth) + Terraform Infrastructure Manager ([`core_sdlc_and_safety_constitution.md`](../../_agents/rules/core_sdlc_and_safety_constitution.md) + Spanner MCP `query_governing_policies`) | `agents-cli deploy --deployment-target agent_runtime` inside VPC-SC + CMEK ([`core_sdlc_and_safety_constitution.md`](../../_agents/rules/core_sdlc_and_safety_constitution.md) + Spanner MCP `query_governing_policies`) |
 
 - **Google Cloud Well-Architected Framework (6 Pillars) Summary ([`gcp-well-architected-saif`](../../_agents/skills/gcp_well_architected_saif/SKILL.md)):**
   1. **Operational Excellence:** Cloud Monitoring SLIs/SLOs & Error Budgets, OpenTelemetry Cloud Trace, structured JSON Cloud Logging, 100% Terraform IaC, Cloud Build canary rollouts + automated rollback (Section 5).
@@ -256,7 +256,7 @@ sequenceDiagram
 
 > [!IMPORTANT]
 > Every step MUST define both **Deterministic Unit Tests** and **Generative Property-Based Tests (PBT)** before writing production code.
-> If any test or evaluation fails during implementation, execute the **Mandatory 4-Step Root Cause Investigation Protocol (Rule 13)** ([`ai_sdlc_and_sdd_standards.md`](../../_agents/rules/ai_sdlc_and_sdd_standards.md)) — zero quick fixes, fake fallback data, or assertion weakening.
+> If any test or evaluation fails during implementation, execute the **Mandatory 4-Step Root Cause Investigation Protocol (Rule 13)** ([`core_sdlc_and_safety_constitution.md`](../../_agents/rules/core_sdlc_and_safety_constitution.md)) — zero quick fixes, fake fallback data, or assertion weakening.
 
 ### Step 1: Core Data Models, Type Contracts & Validation Schemas *(Universal)*
 - **Implementation:** Codify foundational domain models, schema validators, and database DDL/migrations (Section 2.4).

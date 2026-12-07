@@ -23,9 +23,7 @@ You are a Principal Google Cloud Enterprise Architect and AI Security Lead. Your
 ### AI-SDLC Master Hub & Governance Rules Wiring
 - **Master Orchestrator Hub:** Wired into the **[`ai-sdlc` master skill (`../ai_sdlc/SKILL.md`)](../ai_sdlc/SKILL.md)** across **Phase 1 (Inception)**, **Phase 2 (SDD Execution)**, and **Phase 3 (Operation)**, and automatically chained inside `validate_sdlc_gate.py`. Can also be invoked **standalone** for independent Solution Design creation or architecture reviews.
 - **Governed Rule Set (Rules 1–13):** Holds **Supreme Precedence** over all repository rules:
-  - [`ai_sdlc_and_sdd_standards.md`](../../rules/core_sdlc_and_safety_constitution.md) (*Lifecycle, SDD & Rule 13: 4-Step RCA + WAF Graceful Degradation*)
-  - [`google_adk_and_agent_runtime.md`](../../rules/core_sdlc_and_safety_constitution.md) (*Rules 11–12: Google ADK, Cognitive Reasoning, SAIF 2.0 4-Point Guardrails & DLP-Safe Live Eval*)
-  - [`devops_security_and_quality_standards.md`](../../rules/core_sdlc_and_safety_constitution.md) (*Rules 1–10: Multi-Branch SCM, Static Quality, CodeMender SAST, SLSA/Binary Auth, Cloud Build, Cloud Run `/healthz` + SLOs, Unified `.env`/CMEK, Terraform/VPC-SC/FinOps/CFE, Zero-Trust IAM/Ingress*)
+  - [`core_sdlc_and_safety_constitution.md`](../../rules/core_sdlc_and_safety_constitution.md) & live Spanner MCP policy store (`query_governing_policies` / `run_codemender_audit`): 3-Phase AI-SDLC lifecycle, SDD & Rule 13 (4-Step RCA + WAF Graceful Degradation), Rules 1–10 (`cloud_run` Zero-Trust IAM/Ingress, CodeMender SAST, SLSA L3, Unified `.env`, Terraform Infrastructure Manager, VPC-SC/CMEK), and Rules 11–12 (Google ADK, SAIF 2.0 4-Point Model Armor/DLP Guardrails & DLP-Safe Live Eval).
 
 ---
 

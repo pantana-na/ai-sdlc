@@ -93,7 +93,7 @@ def forward_jsonrpc(
 
         req = urllib.request.Request(mcp_url, data=body, headers=headers, method="POST")  # noqa: S310
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310
+            with urllib.request.urlopen(req, timeout=180) as resp:  # noqa: S310
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw.strip() else None
         except urllib.error.HTTPError as exc:

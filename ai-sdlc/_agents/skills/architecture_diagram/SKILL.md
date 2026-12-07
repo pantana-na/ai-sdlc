@@ -10,9 +10,7 @@ Generate professional, dark-themed technical architecture diagrams and documenta
 ## AI-SDLC Master Hub & Governance Rules Wiring
 - **Master Orchestrator Hub:** Wired into the **[`ai-sdlc` master skill (`../ai_sdlc/SKILL.md`)](../ai_sdlc/SKILL.md)** during **Phase 1: Inception (Step 1.4)** for both Greenfield Target Dual-Runtime topologies and Brownfield *"As-Is vs. Target"* modernization diagrams (`docs/<project>-architecture.{md,html}`), and remains invocable **standalone** at any time.
 - **Architectural & Security Governance Alignment:** Every generated topology enforces **[`gcp-well-architected-saif`](../gcp_well_architected_saif/SKILL.md)** alongside the 3 consolidated governance rules:
-  - [`ai_sdlc_and_sdd_standards.md`](../../rules/core_sdlc_and_safety_constitution.md) (*Dual-Runtime boundary, SDD linkage & Rule 13 WAF Graceful Degradation*)
-  - [`google_adk_and_agent_runtime.md`](../../rules/core_sdlc_and_safety_constitution.md) (*Rules 11–12: `agent_runtime` ADK hierarchy, 4-point Model Armor/Cloud DLP hooks, `User Auth` & Externalized HITL*)
-  - [`devops_security_and_quality_standards.md`](../../rules/core_sdlc_and_safety_constitution.md) (*Rules 1–10: `cloud_run` `/healthz`, Pattern 1A ALB+Cloud Armor+IAP / Pattern 1B Direct Cloud Run IAP / Pattern 2 OAuth2 Zero-Trust Ingress, VPC-SC & CMEK*)
+  - [`core_sdlc_and_safety_constitution.md`](../../rules/core_sdlc_and_safety_constitution.md) & live Spanner MCP policy store (`query_governing_policies` / `analyze_blast_radius`): Dual-Runtime boundary (`cloud_run` `/healthz` + `agent_runtime` ADK hierarchy), Pattern 1A/1B/2 Zero-Trust Ingress, 4-point Model Armor/Cloud DLP hooks, Externalized HITL, VPC-SC/CMEK, and Rule 13 WAF Graceful Degradation.
 
 ## Scope
 

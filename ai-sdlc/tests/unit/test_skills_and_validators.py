@@ -60,3 +60,46 @@ def test_zip_validator_rejects_traversal_and_lowercase_skill_md() -> None:
     errs = validate_zip_bytes(buf.getvalue())
     assert any("Zip-slip" in e for e in errs)
     assert any("uppercase 'SKILL.md'" in e for e in errs)
+
+
+def test_all_8_mcp_tools_wired_in_rules_and_skills_and_zero_legacy_rule_links(tmp_path: Path) -> None:
+    from scripts.validate_skills_and_plugins import DEPRECATED_LEGACY_RULE_NAMES, lint_skill_dir
+
+    required_mcp_tools = (
+        "search_catalog",
+        "load_verified_skill",
+        "query_governing_policies",
+        "analyze_blast_radius",
+        "propose_adr_or_spec_sync",
+        "run_codemender_audit",
+        "run_autonomous_pr_task",
+        "get_hitl_approval_status",
+    )
+    ai_sdlc_md = (TOOLKIT_ROOT / "_agents" / "skills" / "ai_sdlc" / "SKILL.md").read_text(encoding="utf-8")
+    core_rule_md = (TOOLKIT_ROOT / "_agents" / "rules" / "core_sdlc_and_safety_constitution.md").read_text(
+        encoding="utf-8"
+    )
+    codemender_md = (TOOLKIT_ROOT / "_agents" / "skills" / "codemender" / "SKILL.md").read_text(encoding="utf-8")
+
+    for tool_name in required_mcp_tools:
+        assert tool_name in ai_sdlc_md, f"Missing MCP tool '{tool_name}' in ai_sdlc/SKILL.md"
+        assert tool_name in core_rule_md, f"Missing MCP tool '{tool_name}' in core_sdlc_and_safety_constitution.md"
+    assert "run_codemender_audit" in codemender_md
+
+    # Verify zero removed legacy rule filenames exist anywhere in _agents/
+    for fpath in (TOOLKIT_ROOT / "_agents").rglob("*"):
+        if fpath.is_file() and fpath.suffix.lower() in {".md", ".html", ".txt", ".yaml", ".yml", ".json"}:
+            content = fpath.read_text(encoding="utf-8", errors="ignore")
+            for legacy in DEPRECATED_LEGACY_RULE_NAMES:
+                assert legacy not in content, f"Stale legacy rule '{legacy}' still referenced in {fpath}"
+
+    # Verify linter catches removed legacy rule filenames fail-closed
+    bad_skill = tmp_path / "bad_legacy_skill"
+    bad_skill.mkdir()
+    (bad_skill / "SKILL.md").write_text(
+        "---\nname: bad-legacy-skill\ndescription: A skill with a stale legacy rule link for regression testing.\n---\n"
+        "See ai_sdlc_and_sdd_standards.md\n",
+        encoding="utf-8",
+    )
+    errs = lint_skill_dir(bad_skill)
+    assert any("removed legacy rule" in e for e in errs)

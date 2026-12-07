@@ -299,7 +299,7 @@
         <rect x="250" y="46" width="780" height="66" rx="6" fill="rgba(120, 53, 15, 0.38)" stroke="#fbbf24" stroke-width="1.5"/>
         <text x="640" y="65" fill="white" font-size="12" font-weight="700" text-anchor="middle">Step 0.1: Activate ai-sdlc &amp; Scaffold Workspace (specs/ &amp; docs/)</text>
         <text x="640" y="82" fill="#e2e8f0" font-size="9" text-anchor="middle">Seeds specs/{baseline,features,plan,templates} &amp; docs/ into repo root; determines Brownfield vs. Greenfield track</text>
-        <text x="640" y="99" fill="#fbbf24" font-size="8" text-anchor="middle">Skill: ai-sdlc • Tool: validate_sdlc_gate.py --init • Rules: AGENTS.md, ai_sdlc_and_sdd_standards.md (always_on)</text>
+        <text x="640" y="99" fill="#fbbf24" font-size="8" text-anchor="middle">Skill: ai-sdlc • Tool: validate_sdlc_gate.py --init • Rules: AGENTS.md, core_sdlc_and_safety_constitution.md (always_on)</text>
 
         <!-- =================================================================
              TRACK HEADERS (BROWNFIELD LEFT vs. GREENFIELD RIGHT)
@@ -331,7 +331,7 @@
         <text x="950" y="244" fill="white" font-size="11" font-weight="600" text-anchor="middle">Step 1.1G: Greenfield Scope &amp; Repository Readiness Check</text>
         <text x="950" y="260" fill="#cbd5e1" font-size="8.5" text-anchor="middle">Confirm greenfield boundary with zero legacy debt; verify specs/features/ &amp; docs/</text>
         <text x="950" y="274" fill="#cbd5e1" font-size="8.5" text-anchor="middle">Establish clean target project layout (app/ for ADK, src/ &amp; server/ for Cloud Run)</text>
-        <text x="950" y="290" fill="#22d3ee" font-size="8" text-anchor="middle">Skill: ai-sdlc • Rule: ai_sdlc_and_sdd_standards.md</text>
+        <text x="950" y="290" fill="#22d3ee" font-size="8" text-anchor="middle">Skill: ai-sdlc • Rule: core_sdlc_and_safety_constitution.md + Spanner MCP</text>
         <text x="950" y="304" fill="#94a3b8" font-size="8" text-anchor="middle">Tools: list_dir, view_file, validate_sdlc_gate.py --init</text>
 
         <!-- Step 1.2B (Brownfield) -->
@@ -400,7 +400,7 @@
         <text x="330" y="774" fill="white" font-size="11" font-weight="600" text-anchor="middle">Step 2.0B: Codify Brownfield Baseline SDD &amp; Test Safety Net</text>
         <text x="330" y="790" fill="#cbd5e1" font-size="8.5" text-anchor="middle">Author specs/baseline/&lt;subsystem&gt;-baseline.md (Hidden SQL sp_*/UI logic matrix);</text>
         <text x="330" y="804" fill="#cbd5e1" font-size="8.5" text-anchor="middle">lock in Characterization Unit Tests (Golden Master) + Generative PBT before changes</text>
-        <text x="330" y="820" fill="#a78bfa" font-size="8" text-anchor="middle">Skill: ai-sdlc (baseline-template.md) • Rule: ai_sdlc_and_sdd_standards.md (Sec 2.1)</text>
+        <text x="330" y="820" fill="#a78bfa" font-size="8" text-anchor="middle">Skill: ai-sdlc (baseline-template.md) • Rule: core_sdlc_and_safety_constitution.md</text>
         <text x="330" y="834" fill="#94a3b8" font-size="8" text-anchor="middle">Tools: write_to_file, ask_question (Triage), pytest/vitest, hypothesis/fast-check</text>
 
         <!-- Step 2.0G (Greenfield Fast-Track) -->
@@ -409,7 +409,7 @@
         <text x="950" y="774" fill="white" font-size="11" font-weight="600" text-anchor="middle">Step 2.0G: Greenfield Baseline Bypass (Proceed to Step 2.1)</text>
         <text x="950" y="790" fill="#cbd5e1" font-size="8.5" text-anchor="middle">No legacy 3-tier or undocumented brownfield baseline to reverse-engineer;</text>
         <text x="950" y="804" fill="#cbd5e1" font-size="8.5" text-anchor="middle">load specs/templates/sdd-template.md directly to author greenfield Feature SDD</text>
-        <text x="950" y="820" fill="#22d3ee" font-size="8" text-anchor="middle">Skill: ai-sdlc (sdd-template.md) • Rule: ai_sdlc_and_sdd_standards.md</text>
+        <text x="950" y="820" fill="#22d3ee" font-size="8" text-anchor="middle">Skill: ai-sdlc (sdd-template.md) • Rule: core_sdlc_and_safety_constitution.md</text>
         <text x="950" y="834" fill="#94a3b8" font-size="8" text-anchor="middle">Tools: view_file (specs/templates/sdd-template.md)</text>
 
         <!-- Step 2.1-2.2B (Brownfield Feature SDD & Plan) -->
@@ -501,7 +501,7 @@
         <text x="330" y="1419" fill="white" font-size="11" font-weight="600" text-anchor="middle">Step 3.0–3.1B: Pre-Merge Gate, Legacy SAST Patching &amp; .env/CMEK</text>
         <text x="330" y="1435" fill="#cbd5e1" font-size="8.5" text-anchor="middle">Clarify deploy params; remediate SQLi/XSS/SAIF risks via CodeMender (cm find/verify/fix);</text>
         <text x="330" y="1449" fill="#cbd5e1" font-size="8.5" text-anchor="middle">consolidate Web.config / .env.* into single unified .env + Secret Manager (CMEK)</text>
-        <text x="330" y="1465" fill="#fb7185" font-size="8" text-anchor="middle">Skills: ai-sdlc, codemender • Rule: devops_security_and_quality_standards.md (Rules 2,3,4,8)</text>
+        <text x="330" y="1465" fill="#fb7185" font-size="8" text-anchor="middle">Skills: ai-sdlc, codemender • Spanner MCP Policy Store (Rules 2,3,4,8)</text>
         <text x="330" y="1479" fill="#94a3b8" font-size="8" text-anchor="middle">Tools: ask_question, cm find/verify/fix (docs/codemender-*.md), ruff/mypy/tsc, pip-audit/npm audit</text>
 
         <!-- Step 3.0-3.1G (Greenfield Pre-Merge & SAST) -->
@@ -510,7 +510,7 @@
         <text x="950" y="1419" fill="white" font-size="11" font-weight="600" text-anchor="middle">Step 3.0–3.1G: Pre-Merge Quality, CodeMender SAST &amp; .env/CMEK Gate</text>
         <text x="950" y="1435" fill="#cbd5e1" font-size="8.5" text-anchor="middle">Clarify deploy target; run static type/lint analysis, 3-stage CodeMender SAST audit</text>
         <text x="950" y="1449" fill="#cbd5e1" font-size="8.5" text-anchor="middle">(Zero High/Critical CVEs), SLSA L3/SCA checks, and unified .env + Secret Manager/CMEK</text>
-        <text x="950" y="1465" fill="#fb7185" font-size="8" text-anchor="middle">Skills: ai-sdlc, codemender • Rule: devops_security_and_quality_standards.md (Rules 2,3,4,8)</text>
+        <text x="950" y="1465" fill="#fb7185" font-size="8" text-anchor="middle">Skills: ai-sdlc, codemender • Spanner MCP Policy Store (Rules 2,3,4,8)</text>
         <text x="950" y="1479" fill="#94a3b8" font-size="8" text-anchor="middle">Tools: ask_question, cm find/verify/fix (docs/codemender-*.md), ruff/mypy/tsc, pip-audit/npm audit</text>
 
         <!-- Step 3.2: Multi-Branch Git Integration -->
@@ -530,7 +530,7 @@
         <text x="640" y="1545" fill="#cbd5e1" font-size="8" text-anchor="middle">• Validate manifest inside VPC-SC + CMEK perimeter</text>
         <text x="640" y="1559" fill="#cbd5e1" font-size="8" text-anchor="middle">• Deploy Orchestrator, Subagents, User Auth &amp; HITL</text>
         <text x="640" y="1573" fill="#cbd5e1" font-size="8" text-anchor="middle">• Wire 4-pt Model Armor + Cloud DLP callbacks</text>
-        <text x="640" y="1591" fill="#fbbf24" font-size="7.5" text-anchor="middle">Skill: ai-sdlc • Rule: google_adk_and_agent_runtime.md</text>
+        <text x="640" y="1591" fill="#fbbf24" font-size="7.5" text-anchor="middle">Skill: ai-sdlc • Spanner MCP Policy Store (ADK &amp; SAIF 2.0)</text>
         <text x="640" y="1604" fill="#94a3b8" font-size="7.5" text-anchor="middle">Tool: agents-cli deploy --deployment-target agent_runtime</text>
 
         <!-- Step 3.3B: Cloud Run & Cutover Deployment -->

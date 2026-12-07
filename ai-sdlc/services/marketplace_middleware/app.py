@@ -258,8 +258,90 @@ def _get_gcs_bucket() -> Any | None:
     return client.bucket(bucket_name)
 
 
+def _parse_mcp_toolbox_rows(body: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Parse standard MCP Toolbox `/mcp` JSON-RPC `tools/call` responses into row dicts."""
+    if not isinstance(body, dict) or body.get("error"):
+        return None
+    res = body.get("result")
+    if isinstance(res, dict):
+        if res.get("isError"):
+            return None
+        content = res.get("content")
+        if isinstance(content, list):
+            rows: list[dict[str, Any]] = []
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                txt = item.get("text")
+                if not isinstance(txt, str) or not txt.strip():
+                    continue
+                parsed = json.loads(txt)
+                if isinstance(parsed, list):
+                    rows.extend(dict(r) for r in parsed if isinstance(r, dict))
+                elif isinstance(parsed, dict):
+                    rows.append(dict(parsed))
+            return rows
+    if isinstance(res, str):
+        parsed = json.loads(res) if res.strip() else []
+        if isinstance(parsed, list):
+            return [dict(r) for r in parsed if isinstance(r, dict)]
+    if isinstance(res, list):
+        return [dict(r) for r in res if isinstance(r, dict)]
+    return None
+
+
+def _invoke_persona_toolbox(
+    env_var: str,
+    tool_name: str,
+    params: dict[str, Any],
+) -> tuple[list[dict[str, Any]], str] | None:
+    """Invoke a deployed per-persona Cloud Run MCP Toolbox service via standard MCP `/mcp` + OIDC ID token.
+
+    Returns `(rows, source_uri)` when the persona toolbox responds with 200 OK,
+    or `None` when unset/unreachable (allowing graceful Spanner SDK fallback).
+    """
+    toolbox_url = os.getenv(env_var, "").strip().rstrip("/")
+    if not toolbox_url.startswith("https://"):
+        return None
+    try:
+        id_token = _mint_cloud_run_id_token(toolbox_url)
+        endpoint = f"{toolbox_url}/mcp"
+        rpc_body = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": params},
+        }
+        resp = httpx.post(
+            endpoint,
+            headers={"Authorization": f"Bearer {id_token}", "Content-Type": "application/json"},
+            json=rpc_body,
+            timeout=20.0,
+        )
+        if resp.status_code != 200:
+            return None
+        rows = _parse_mcp_toolbox_rows(resp.json())
+        if rows is not None:
+            return rows, f"mcp_toolbox://{endpoint}#{tool_name}"
+    except Exception:
+        return None
+    return None
+
+
 def _query_spanner_policies(framework: str = "ALL") -> dict[str, Any]:
-    """Query live Cloud Spanner `Requirements` table (WAF/SAIF/Overlays/Org Policies)."""
+    """Query live Cloud Spanner `Requirements` via per-persona `impact-analyst` MCP Toolbox (or Spanner fallback)."""
+    fw = (framework or "ALL").strip()
+    tbx = _invoke_persona_toolbox("TOOLBOX_ANALYST_URL", "query_governing_policies", {"framework_filter": fw})
+    if tbx is not None:
+        rows, src = tbx
+        return {
+            "status": "OK",
+            "source": src,
+            "framework_filter": fw,
+            "count": len(rows),
+            "policies": rows,
+        }
+
     project = os.getenv("GCP_PROJECT", "").strip()
     instance_id = os.getenv("SPANNER_INSTANCE", "").strip()
     database_id = os.getenv("SPANNER_DATABASE", "").strip()
@@ -274,7 +356,6 @@ def _query_spanner_policies(framework: str = "ALL") -> dict[str, Any]:
 
     client = spanner.Client(project=project)
     db = client.instance(instance_id).database(database_id)
-    fw = (framework or "ALL").strip()
     sql = (
         "SELECT req_id, framework, policy_source, title, severity, description "
         "FROM Requirements "
@@ -309,10 +390,21 @@ def _query_spanner_policies(framework: str = "ALL") -> dict[str, Any]:
 
 
 def _query_spanner_blast_radius(api_id: str) -> dict[str, Any]:
-    """Run live cycle-safe ISO GQL MATCH TRAIL traversal on Cloud Spanner SdlcGraph."""
+    """Run live cycle-safe ISO GQL MATCH TRAIL traversal via `impact-analyst` MCP Toolbox (or Spanner fallback)."""
     clean_api = api_id.strip()
     if not re.fullmatch(r"[a-z0-9][a-z0-9\-]{2,63}", clean_api):
         raise HTTPException(status_code=400, detail=f"Invalid api_id format: {api_id!r}")
+
+    tbx = _invoke_persona_toolbox("TOOLBOX_ANALYST_URL", "analyze_api_blast_radius", {"api_id": clean_api})
+    if tbx is not None:
+        callers, src = tbx
+        return {
+            "status": "OK",
+            "source": src,
+            "api_id": clean_api,
+            "impacted_count": len(callers),
+            "impacted_callers": callers,
+        }
 
     project = os.getenv("GCP_PROJECT", "").strip()
     instance_id = os.getenv("SPANNER_INSTANCE", "").strip()
@@ -361,7 +453,13 @@ def _query_spanner_blast_radius(api_id: str) -> dict[str, Any]:
 
 
 def _query_spanner_security_findings(min_severity: str = "HIGH") -> dict[str, Any]:
-    """Query live Cloud Spanner `SecurityComplianceImpactView` for open findings."""
+    """Query `SecurityComplianceImpactView` via `security-auditor` MCP Toolbox (or Spanner fallback)."""
+    sev = (min_severity or "HIGH").upper()
+    tbx = _invoke_persona_toolbox("TOOLBOX_AUDITOR_URL", "audit_security_compliance_impact", {"min_severity": sev})
+    if tbx is not None:
+        rows, src = tbx
+        return {"status": "OK", "source": src, "min_severity": sev, "count": len(rows), "findings": rows}
+
     project = os.getenv("GCP_PROJECT", "").strip()
     instance_id = os.getenv("SPANNER_INSTANCE", "").strip()
     database_id = os.getenv("SPANNER_DATABASE", "").strip()
@@ -384,15 +482,15 @@ def _query_spanner_security_findings(min_severity: str = "HIGH") -> dict[str, An
     with db.snapshot() as snapshot:
         results = snapshot.execute_sql(
             sql,
-            params={"min_sev": min_severity},
+            params={"min_sev": sev},
             param_types={"min_sev": spanner.param_types.STRING},
         )
-        for fid, scanner, sev, risk, triage, svc, req_id, fw in results:
+        for fid, scanner, s, risk, triage, svc, req_id, fw in results:
             rows.append(
                 {
                     "finding_id": fid,
                     "scanner": scanner,
-                    "severity": sev,
+                    "severity": s,
                     "saif_risk_id": risk,
                     "triage_status": triage,
                     "service_id": svc,
@@ -400,7 +498,13 @@ def _query_spanner_security_findings(min_severity: str = "HIGH") -> dict[str, An
                     "framework": fw,
                 }
             )
-    return {"status": "OK", "min_severity": min_severity, "count": len(rows), "findings": rows}
+    return {
+        "status": "OK",
+        "source": f"spanner://{project}/{instance_id}/{database_id}",
+        "min_severity": sev,
+        "count": len(rows),
+        "findings": rows,
+    }
 
 
 async def _invoke_agent_runtime(target_agent: str, prompt: str, session_id: str) -> dict[str, Any]:
@@ -435,18 +539,25 @@ async def _invoke_agent_runtime(target_agent: str, prompt: str, session_id: str)
             "input": {"session_id": session_id, "prompt": prompt, "target_agent": target_agent},
         }
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.post(url, headers=headers, json=payload)
-        if resp.status_code >= 400:
-            return {
-                "status": "UPSTREAM_ERROR",
-                "http_status": resp.status_code,
-                "target_agent": target_agent,
-                "detail": resp.text[:500],
-            }
-        data = resp.json()
-        unwrapped = data.get("output", data) if isinstance(data, dict) else data
-        return {"status": "OK", "target_agent": target_agent, "agent_output": unwrapped}
+    try:
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+    except httpx.TimeoutException:
+        return {
+            "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+            "target_agent": target_agent,
+            "reason": "Upstream agent_runtime request timed out after 180s",
+        }
+    if resp.status_code >= 400:
+        return {
+            "status": "UPSTREAM_ERROR",
+            "http_status": resp.status_code,
+            "target_agent": target_agent,
+            "detail": resp.text[:500],
+        }
+    data = resp.json()
+    unwrapped = data.get("output", data) if isinstance(data, dict) else data
+    return {"status": "OK", "target_agent": target_agent, "agent_output": unwrapped}
 
 
 async def _query_hitl_status(proposal_id: str) -> dict[str, Any]:

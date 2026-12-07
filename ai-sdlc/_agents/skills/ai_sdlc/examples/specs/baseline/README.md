@@ -1,6 +1,6 @@
 # Baseline Specifications (`specs/baseline/`)
 
-This directory houses **Brownfield `"As-Is"` Baseline Specifications** authored using [`../templates/baseline-template.md`](../templates/baseline-template.md) under [`_agents/rules/ai_sdlc_and_sdd_standards.md`](../../_agents/rules/ai_sdlc_and_sdd_standards.md) and the [Brownfield Assessment Playbook](../../_agents/skills/ai_sdlc/references/brownfield_assessment_playbook.md).
+This directory houses **Brownfield `"As-Is"` Baseline Specifications** authored using [`../templates/baseline-template.md`](../templates/baseline-template.md) under [`_agents/rules/core_sdlc_and_safety_constitution.md`](../../_agents/rules/core_sdlc_and_safety_constitution.md) and the [Brownfield Assessment Playbook](../../_agents/skills/ai_sdlc/references/brownfield_assessment_playbook.md).
 
 ## Mirrored 8-Section Brownfield Baseline Structure (`baseline-template.md`)
 

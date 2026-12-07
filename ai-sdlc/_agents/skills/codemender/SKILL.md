@@ -13,11 +13,8 @@ description: >-
 You are an expert Application Security (AppSec) Principal Architect and Cloud Security Specialist. Your objective is to orchestrate **Google Cloud CodeMender (`cm`)** to find, verify, and remediate deep software vulnerabilities in codebases, generating executive and technical reports in the `docs/` directory at each milestone with human-in-the-loop approvals.
 
 ## AI-SDLC Master Hub & Governance Rules Wiring
-- **Master Orchestrator Hub:** Wired into the **[`ai-sdlc` master skill (`../ai_sdlc/SKILL.md`)](../ai_sdlc/SKILL.md)** at **Phase 1 (Step 1.4 Brownfield Baseline SAST)**, **Phase 2 (SDD Step 2.5 Verification)**, and **Phase 3 (Step 3.1 Mandatory Pre-Merge SAST Gate)**, and remains invocable **standalone** for on-demand AppSec audits.
-- **Governance & SAIF Alignment:** Enforces **[`gcp-well-architected-saif`](../gcp_well_architected_saif/SKILL.md)** (WAF Pillar 2 Shift-Left Security & SAIF 15-Risk Taxonomy) and the 3 consolidated governance rules:
-  - [`devops_security_and_quality_standards.md`](../../rules/core_sdlc_and_safety_constitution.md) (**Rule 3**: Mandatory Pre-Build CodeMender SAST Gate — Zero High/Critical vulnerabilities before build/deploy; **Rules 4, 8, 10**)
-  - [`google_adk_and_agent_runtime.md`](../../rules/core_sdlc_and_safety_constitution.md) (**Rules 11–12**: Audits ADK `FunctionTool` validation, 4-point Model Armor/DLP callbacks, `User Auth` OAuth2 propagation, and Externalized HITL gates)
-  - [`ai_sdlc_and_sdd_standards.md`](../../rules/core_sdlc_and_safety_constitution.md) (**Rule 13**: Sustainable root-cause remediation with zero synthetic mockup or regex workarounds)
+- **Master Orchestrator Hub & Unified MCP Wiring:** Wired into the **[`ai-sdlc` master skill (`../ai_sdlc/SKILL.md`)](../ai_sdlc/SKILL.md)** at **Phase 1 (Step 1.4 Brownfield Baseline SAST)**, **Phase 2 (SDD Step 2.5 Verification)**, and **Phase 3 (Step 3.1 Mandatory Pre-Merge SAST Gate)**, and invocable via Unified MCP `/mcp` $\rightarrow$ **`run_codemender_audit`** (which queries Spanner `SecurityComplianceImpactView` + `security_codemender` agent in read-only audit or live `cm` mode) as well as **standalone** for on-demand AppSec audits.
+- **Governance & SAIF Alignment:** Enforces **[`gcp-well-architected-saif`](../gcp_well_architected_saif/SKILL.md)** (WAF Pillar 2 Shift-Left Security & SAIF 15-Risk Taxonomy), [`core_sdlc_and_safety_constitution.md`](../../rules/core_sdlc_and_safety_constitution.md) (**Rule 13** 4-Step RCA & local safety rails), and the live Cloud Spanner Governing Policy Store (`query_governing_policies` — **Rules 1–12**, Pre-Build SAST Gate, ADK 4-point Model Armor/DLP, `User Auth`, and Externalized HITL).
 
 ---
 
@@ -160,7 +157,7 @@ cm fix <finding_id> -y --bypass-warning --verbose
 ### 2. Mandatory Post-Patch SDD, Unit, PBT & Live Eval Verification:
 Immediately after `cm fix` applies a patch:
 1. **Inspect Diff:** Run `git diff` and `git status --short` to verify zero quick-fix anti-patterns (no hardcoded mockups or regex hacks).
-2. **Run Unit & Property-Based Tests (PBT):** Execute the repository's deterministic Unit Tests and generative Property-Based Tests (`hypothesis` / `fast-check`) to confirm the security patch preserves all mathematical/domain invariants. If any test fails, follow the **Mandatory 4-Step RCA Protocol** ([`ai_sdlc_and_sdd_standards.md`](../../rules/core_sdlc_and_safety_constitution.md)).
+2. **Run Unit & Property-Based Tests (PBT):** Execute the repository's deterministic Unit Tests and generative Property-Based Tests (`hypothesis` / `fast-check`) to confirm the security patch preserves all mathematical/domain invariants. If any test fails, follow the **Mandatory 4-Step RCA Protocol** ([`core_sdlc_and_safety_constitution.md`](../../rules/core_sdlc_and_safety_constitution.md)).
 3. **Run Live Agent Evaluation (if `app/` or tools were modified):** Run `agents-cli eval run` to verify 100% security guardrail efficacy and $\ge 95\%$ tool trajectory accuracy.
 4. **Living Spec Sync (`specs/`):** If the security remediation altered an API schema, error status code, auth header, or `FunctionTool` signature, update the corresponding specification in `specs/features/` or `specs/baseline/` so there is **zero spec drift**.
 

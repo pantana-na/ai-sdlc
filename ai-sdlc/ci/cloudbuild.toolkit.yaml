@@ -173,6 +173,11 @@ steps:
 
         HITL_URL="$$(gcloud run services describe "${_HITL_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"
         echo "$${HITL_URL}" > /workspace/.hitl_url
+        for short in analyst curator auditor; do
+          gcloud run services describe "ai-sdlc-tbx-$${short}-${_ENVIRONMENT}" \
+            --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)' \
+            > "/workspace/.tbx_$${short}_url" || true
+        done
 
   - id: "5b-spanner-sync-and-kms-skill-publish"
     name: "python:3.12-slim-bookworm"
@@ -212,6 +217,9 @@ steps:
         pip install --no-cache-dir --quiet google-auth requests pyyaml
         AGENT_DIGEST="$$(cat /workspace/.agent_digest)"
         HITL_URL="$$(cat /workspace/.hitl_url 2>/dev/null || true)"
+        TBX_ANALYST_URL="$$(cat /workspace/.tbx_analyst_url 2>/dev/null || true)"
+        TBX_CURATOR_URL="$$(cat /workspace/.tbx_curator_url 2>/dev/null || true)"
+        TBX_AUDITOR_URL="$$(cat /workspace/.tbx_auditor_url 2>/dev/null || true)"
         python3 scripts/deploy_agent_runtime.py \
           --project "${_GCP_PROJECT}" \
           --region "${_AI_REGION}" \
@@ -225,6 +233,9 @@ steps:
           --env "SPANNER_INSTANCE=${_SPANNER_INSTANCE}" \
           --env "SPANNER_DATABASE=${_SPANNER_DATABASE}" \
           --env "HITL_GATE_URL=$${HITL_URL}" \
+          --env "TOOLBOX_ANALYST_URL=$${TBX_ANALYST_URL}" \
+          --env "TOOLBOX_CURATOR_URL=$${TBX_CURATOR_URL}" \
+          --env "TOOLBOX_AUDITOR_URL=$${TBX_AUDITOR_URL}" \
           --env "MODEL_ARMOR_TEMPLATE_ID=projects/${_GCP_PROJECT}/locations/${_AI_REGION}/templates/ai-sdlc-saif-guardrail-${_ENVIRONMENT}" \
           --env "ENABLE_AGENT_CODEMENDER=${_ENABLE_CODEMENDER}" \
           --env "ENABLE_AGENT_AUTONOMOUS_CODER=${_ENABLE_AUTONOMOUS_CODER}" \

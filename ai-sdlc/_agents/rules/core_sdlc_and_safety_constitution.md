@@ -16,9 +16,16 @@ description: "Lean Core AI-SDLC Constitution: enforces the 3-Phase AI-SDLC inter
 
 ---
 
-## 2. Mandatory Spanner Governing Policy Lookup & Graceful Degradation
-1. **Phase 1 & Phase 2 Lookup Mandate:** Before approving Phase 1 architecture or completing Phase 2 SDD Sections 3–8, **MUST invoke Unified MCP `/mcp` $\rightarrow$ `query_governing_policies` and `analyze_blast_radius`** to fetch the customer's authoritative `WAF-*`, `SAIF-*`, `GOV-*`, regulatory overlay, and `ORG-*` requirements + governing ADRs from Cloud Spanner.
-2. **Deterministic Citation Gate:** Every SDD must cite the retrieved policy IDs (`WAF-*`, `SAIF-*`, `ORG-*`).
+## 2. Mandatory Unified MCP Tool Triggers & Graceful Degradation
+1. **Phase → Unified MCP (`/mcp`) Trigger Matrix (All 8 Tools):**
+   | Lifecycle Phase | Mandatory / Conditional MCP Tool(s) | Cloud Backend & Purpose |
+   | :--- | :--- | :--- |
+   | **Phase 0 (Setup / Discovery)** | `search_catalog`, `load_verified_skill` | Discover and load Cloud KMS P-256 verified toolkit skills from GCS / Registry. |
+   | **Phase 1 (Inception)** | `query_governing_policies`, `analyze_blast_radius` *(+ `run_codemender_audit` if Brownfield)* | Fetch authoritative `WAF-*`, `SAIF-*`, regulatory overlay & `ORG-*` policies, ISO GQL blast radius, and baseline open security findings from Spanner `SdlcGraph`. |
+   | **Phase 2 (Steps 2.1–2.3 SDD)** | `propose_adr_or_spec_sync`, `run_codemender_audit` | Invoke `sdd_curator` to draft & persist `PROPOSED` ADRs/SDDs (returning `proposal_id` + `payload_sha256`), and run pre-code SAIF/findings audit via `security_codemender`. |
+   | **Phase 2 (Step 2.5 Sync)** | `propose_adr_or_spec_sync`, `get_hitl_approval_status` | Synchronize living spec deltas and verify externalized HITL approval state on `hitl_policy_gate` for every returned `proposal_id`. |
+   | **Phase 3 (Operation)** | `run_codemender_audit` *(+ `run_autonomous_pr_task` only on explicit user request)* | Run pre-merge SAIF/CodeMender security gate and (when explicitly requested) delegate PR-only implementation planning to `autonomous_coder`. |
+2. **Deterministic Citation Gate:** Every SDD must cite the retrieved policy IDs (`WAF-*`, `SAIF-*`, `ORG-*`) and any tracked `proposal_id`.
 3. **Tier-0 (`lite`) & Outage Graceful Degradation (WAF Pillar 3):** If running Tier 0 (`lite`) or if Spanner MCP returns `UPSTREAM_UNAVAILABLE_DEGRADED`, fall back to `_agents/skills/gcp_well_architected_saif/references/fallback_policy_baseline.md` and stamp the SDD explicitly with `policy_source: "LOCAL_FALLBACK_DEGRADED"` and `as_of_timestamp`. Never silently skip WAF/SAIF compliance.
 
 ---

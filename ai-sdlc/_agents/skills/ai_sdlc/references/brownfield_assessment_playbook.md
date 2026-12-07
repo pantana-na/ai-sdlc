@@ -37,7 +37,7 @@ Inspect and extract implicit business rules from the four places where legacy 3-
    - Identify stateful assumptions that will break when migrating to stateless **Google Cloud Run (`cloud_run`)** containers or **`agent_runtime`**.
 3. **Configuration & Infrastructure Bindings (`Web.config` / `App.config` / IIS):**
    - Extract all `<appSettings>`, `<connectionStrings>`, `<system.serviceModel>` (WCF bindings/endpoints), and `<system.web>` authentication modes (`Windows`, `Forms`, `None`).
-   - Map every environment-specific setting to the target unified single-file `.env` (`NONPROD_*` and `PROD_*` blocks) per [`devops_security_and_quality_standards.md`](../../../rules/devops_security_and_quality_standards.md) Rule 8.
+   - Map every environment-specific setting to the target unified single-file `.env` (`NONPROD_*` and `PROD_*` blocks) per [`core_sdlc_and_safety_constitution.md`](../../../rules/core_sdlc_and_safety_constitution.md) and Spanner MCP `query_governing_policies` (Rule 8).
 4. **Authentication, Identity & Perimeter Coupling (WAF Pillar 2 & SAIF 2.0):**
    - Identify legacy Active Directory / LDAP / Integrated Windows Authentication (`WindowsIdentity`, `[Authorize(Roles = ...)]`) and ask the user via `ask_question` how to map it to Google Cloud Run's Zero-Trust IAM/Ingress patterns (**Pattern 1A: ALB + Cloud Armor + IAP** `[Default for Tier-1, external/B2B & regulated apps]`, **Pattern 1B: Direct Cloud Run IAP (`--iap`)** `[Internal workforce, single-region & cost-optimized apps]`, **Pattern 2: App-Level OAuth 2.0/OIDC + Cloud Armor** `[Custom OIDC UX]`, or **Pattern 3: Direct Unauthenticated Ingress** `[STRICTLY restricted to approved anonymous public non-sensitive static/marketing pages]`).
    - Identify regulated data stores (PII, PCI, PHI, MNPI) requiring **VPC Service Controls (`VPC-SC`)**, **Private Service Connect (PSC)**, and **Cloud KMS (`CMEK` / HSM / EKM)**.
@@ -61,7 +61,7 @@ Modern cloud-native applications (React/Next.js/Vite frontends, FastAPI/Express/
 2. **Data Model & Type Drift Audit:**
    - Compare frontend TypeScript types (`interface`, `type`, `zod`) against backend Python Pydantic models (`BaseModel`), ORM models (SQLAlchemy, Prisma, Drizzle), and actual database schemas.
    - Flag any "any"-typed payloads, unvalidated JSON dicts, or schema mismatches between frontend and backend.
-3. **AI Agent, WAF & SAIF 2.0 Anti-Pattern Audit ([`google_adk_and_agent_runtime.md`](../../../rules/google_adk_and_agent_runtime.md) & [`gcp-well-architected-saif`](../../gcp_well_architected_saif/SKILL.md)):**
+3. **AI Agent, WAF & SAIF 2.0 Anti-Pattern Audit ([`core_sdlc_and_safety_constitution.md`](../../../rules/core_sdlc_and_safety_constitution.md), Spanner MCP `query_governing_policies` & [`gcp-well-architected-saif`](../../gcp_well_architected_saif/SKILL.md)):**
    - If the modern codebase includes AI/LLM features, inspect for prohibited anti-patterns:
      - ❌ **Runtime Coupling:** Are LLM/Agent reasoning loops running directly inside the Cloud Run web server instead of being decoupled into `agent_runtime`?
      - ❌ **Heuristic Routing:** Are there regex patterns (`re.search`), keyword lists, or `if/else` string checks routing user intents instead of cognitive ADK `OrchestratorAgent` reasoning?

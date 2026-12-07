@@ -121,15 +121,18 @@ def build_agent_roster(
         ),
     }
 
-    if enable_codemender:
-        roster["security_codemender"] = SubagentSpec(
-            agent_id="security_codemender",
-            role="Security & CodeMender SAST Orchestrator",
-            iam_privilege="SANDBOX_DELEGATOR_HITL_FIX",
-            requires_external_hitl=True,
-            sandbox_template="security-sandbox",
-            model=deep_model,
-        )
+    roster["security_codemender"] = SubagentSpec(
+        agent_id="security_codemender",
+        role=(
+            "Security & CodeMender SAST Orchestrator"
+            if enable_codemender
+            else "Security & SAIF 15-Risk Auditor (SAST_MODE=FALLBACK_STATIC)"
+        ),
+        iam_privilege="SANDBOX_DELEGATOR_HITL_FIX" if enable_codemender else "SPANNER_READ_ONLY_AUDIT",
+        requires_external_hitl=True,
+        sandbox_template="security-sandbox" if enable_codemender else None,
+        model=deep_model,
+    )
 
     if enable_autonomous_coder:
         roster["autonomous_coder"] = SubagentSpec(

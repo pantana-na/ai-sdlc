@@ -17,9 +17,7 @@ You are an expert Google Cloud Principal Architect and FinOps Specialist. Your o
 ## AI-SDLC Master Hub & Governance Rules Wiring
 - **Master Orchestrator Hub:** Wired into the **[`ai-sdlc` master skill (`../ai_sdlc/SKILL.md`)](../ai_sdlc/SKILL.md)** during **Phase 1: Inception (Step 1.4)** and **Phase 3: Operation (Pre-Deploy FinOps Validation)** (`docs/gcp_cost_estimate_<project>.md`), and remains invocable **standalone** for independent FinOps BoM modeling.
 - **WAF, SAIF & Governance Alignment:** Enforces **[`gcp-well-architected-saif`](../gcp_well_architected_saif/SKILL.md)** (WAF Pillar 4 FinOps Unit Economics, Pillar 3 Provisioned Throughput + PayGo spillover, Pillar 6 Sustainability `CFE %`) and the 3 consolidated governance rules:
-  - [`devops_security_and_quality_standards.md`](../../rules/core_sdlc_and_safety_constitution.md) (**Rules 8–10**: Multi-env `NONPROD_*`/`PROD_*` scale-to-zero vs. HA sizing, CMEK/VPC-SC/Cloud Armor SKUs, Zero-Trust IAM/Ingress Patterns 1–2)
-  - [`google_adk_and_agent_runtime.md`](../../rules/core_sdlc_and_safety_constitution.md) (**Rules 11–12**: `agent_runtime` multi-hop ADK token sizing, 4-point Model Armor + Cloud DLP inspection volume, Context Caching, and `agents-cli eval` run costs)
-  - [`ai_sdlc_and_sdd_standards.md`](../../rules/core_sdlc_and_safety_constitution.md) (*Zero Silent Assumptions `ask_question` mandate*)
+  - [`core_sdlc_and_safety_constitution.md`](../../rules/core_sdlc_and_safety_constitution.md) & live Spanner MCP policy store (`query_governing_policies`): Zero Silent Assumptions `ask_question` mandate, multi-env `NONPROD_*`/`PROD_*` scale-to-zero vs. HA sizing, CMEK/VPC-SC/Cloud Armor SKUs, `agent_runtime` multi-hop ADK token sizing, 4-point Model Armor + Cloud DLP inspection volume, Context Caching, and live eval run costs.
 
 ---
 

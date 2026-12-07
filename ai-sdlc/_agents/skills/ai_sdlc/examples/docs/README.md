@@ -38,6 +38,6 @@ This repository maintains a strict boundary between specification documents and 
 - **Agent Operating Manual:** [`AGENTS.md`](../AGENTS.md)
 - **Master AI-SDLC Orchestrator Skill:** [`_agents/skills/ai_sdlc/SKILL.md`](../_agents/skills/ai_sdlc/SKILL.md)
 - **Google Cloud WAF & SAIF Governance Skill:** [`_agents/skills/gcp_well_architected_saif/SKILL.md`](../_agents/skills/gcp_well_architected_saif/SKILL.md)
-- **DevOps, Security & Quality Standards:** [`_agents/rules/devops_security_and_quality_standards.md`](../_agents/rules/devops_security_and_quality_standards.md)
+- **Core AI-SDLC Constitution & Policy Store:** [`_agents/rules/core_sdlc_and_safety_constitution.md`](../_agents/rules/core_sdlc_and_safety_constitution.md) + live Cloud Spanner MCP (`query_governing_policies`)
 - **System Specifications:** [`specs/README.md`](../specs/README.md)
 

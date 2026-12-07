@@ -113,27 +113,33 @@ def _persist_approval_spanner(idem_key: str, record: dict[str, Any]) -> None:
         )
 
 
-def _lookup_proposal_status(proposal_id: str) -> dict[str, Any] | None:
+def _lookup_proposal_status(proposal_id: str) -> tuple[str, dict[str, Any]] | None:
     db = _spanner_db()
     if db is None:
-        return _PROPOSAL_STORE.get(proposal_id)
+        rec = _PROPOSAL_STORE.get(proposal_id)
+        if rec is None:
+            return None
+        kind = "HITL_APPROVAL" if rec.get("status") == "APPROVED" else "HITL_PROPOSAL"
+        return kind, rec
 
     from google.cloud import spanner
 
     with db.snapshot() as snap:
         rows = list(
             snap.execute_sql(
-                "SELECT details FROM AuditEvents "
-                "WHERE action_type = 'HITL_APPROVAL' AND target_id = @pid "
-                "ORDER BY created_at DESC LIMIT 1",
+                "SELECT action_type, details FROM AuditEvents "
+                "WHERE action_type IN ('HITL_APPROVAL', 'HITL_PROPOSAL') AND target_id = @pid "
+                "ORDER BY CASE WHEN action_type = 'HITL_APPROVAL' THEN 0 ELSE 1 END, created_at DESC "
+                "LIMIT 1",
                 params={"pid": proposal_id},
                 param_types={"pid": spanner.param_types.STRING},
             )
         )
     if not rows:
         return None
-    details = rows[0][0]
-    return json.loads(details) if isinstance(details, str) else dict(details)
+    action_type, details = rows[0][0], rows[0][1]
+    parsed = json.loads(details) if isinstance(details, str) else dict(details)
+    return str(action_type), parsed
 
 
 def sign_hitl_approval(proposal_id: str, payload_sha256: str, approver_email: str, expires_at: int) -> str:
@@ -240,9 +246,20 @@ def verify(req: VerifyRequest) -> dict[str, Any]:
 
 @app.get("/v1/hitl/status/{proposal_id}")
 def get_status(proposal_id: str) -> dict[str, Any]:
-    record = _lookup_proposal_status(proposal_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail=f"No HITL approval record found for '{proposal_id}'")
+    found = _lookup_proposal_status(proposal_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail=f"No HITL proposal or approval record found for '{proposal_id}'")
+    action_type, record = found
+    if action_type == "HITL_PROPOSAL":
+        return {
+            "proposal_id": proposal_id,
+            "approved": False,
+            "expired": False,
+            "approver_email": None,
+            "expires_at": None,
+            "payload_sha256": record.get("payload_sha256"),
+            "status": "PROPOSED_AWAITING_HITL",
+        }
     expired = int(time.time()) > int(record.get("expires_at", 0))
     return {
         "proposal_id": proposal_id,
@@ -250,5 +267,6 @@ def get_status(proposal_id: str) -> dict[str, Any]:
         "expired": expired,
         "approver_email": record.get("approver_email"),
         "expires_at": record.get("expires_at"),
+        "payload_sha256": record.get("payload_sha256"),
         "status": "EXPIRED" if expired else "APPROVED",
     }

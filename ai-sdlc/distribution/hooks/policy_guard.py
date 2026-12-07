@@ -30,6 +30,57 @@ DANGEROUS_SHELL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 DESTRUCTIVE_TOOL_PREFIXES = ("delete_", "drop_", "destroy_", "wipe_", "truncate_")
 
+SHELL_AND_EXEC_TOOLS = frozenset(
+    {
+        "run_command",
+        "run_shell",
+        "bash",
+        "sh",
+        "shell",
+        "terminal",
+        "exec",
+        "execute_command",
+        "send_input",
+    }
+)
+
+FILE_MUTATION_TOOLS = frozenset(
+    {
+        "write_file",
+        "write_to_file",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "create_file",
+        "patch_file",
+    }
+)
+
+DOC_PROSE_EXTENSIONS = frozenset({".md", ".mdx", ".txt", ".rst", ".adoc"})
+
+
+def _extract_target_path(tool_input: Any) -> str:
+    if not isinstance(tool_input, dict):
+        return ""
+    for key in ("Path", "path", "TargetFile", "target_file", "file_path", "filename"):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _should_scan_shell_patterns(tool_name: str, tool_input: Any) -> bool:
+    """Scope shell/IaC regex checks to command runners and non-doc file mutations."""
+    lname = tool_name.lower()
+    if lname in SHELL_AND_EXEC_TOOLS or any(tok in lname for tok in ("shell", "bash", "exec", "command", "terminal")):
+        return True
+    if lname in FILE_MUTATION_TOOLS:
+        target = _extract_target_path(tool_input).lower()
+        if target and any(target.endswith(ext) for ext in DOC_PROSE_EXTENSIONS):
+            return False
+        return True
+    return False
+
 
 def _extract_leaf_strings(value: Any) -> list[str]:
     if isinstance(value, str):
@@ -80,10 +131,11 @@ def evaluate_pre_tool_use(event: dict[str, Any]) -> dict[str, Any]:
             "reason": f"Tool '{tool_name}' blocked by destructive naming policy (SAIF RAC)",
         }
 
-    for leaf in _extract_leaf_strings(tool_input):
-        for label, pattern in DANGEROUS_SHELL_PATTERNS:
-            if pattern.search(leaf):
-                return {"decision": "deny", "reason": f"Blocked dangerous pattern: {label}"}
+    if _should_scan_shell_patterns(tool_name, tool_input):
+        for leaf in _extract_leaf_strings(tool_input):
+            for label, pattern in DANGEROUS_SHELL_PATTERNS:
+                if pattern.search(leaf):
+                    return {"decision": "deny", "reason": f"Blocked dangerous pattern: {label}"}
 
     return {"decision": "allow", "reason": "Policy checks passed"}
 
