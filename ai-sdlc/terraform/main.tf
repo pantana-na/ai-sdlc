@@ -250,7 +250,7 @@ resource "google_model_armor_template" "saif_4pt_guardrail" {
   }
 }
 
-# 7. Cloud Run Externalized HITL Policy Gate (Secret Manager HMAC Key + Spanner AuditEvents Persistence)
+# 7. Cloud Run Externalized HITL Policy Gate API (Cloud Run IAM + Secret Manager HMAC + Spanner AuditEvents)
 resource "google_cloud_run_v2_service" "hitl_policy_gate" {
   count               = local.provision_cloud ? 1 : 0
   name                = var.hitl_service_name
@@ -271,6 +271,77 @@ resource "google_cloud_run_v2_service" "hitl_policy_gate" {
         limits = {
           cpu    = tostring(var.cloud_run_cpu)
           memory = var.cloud_run_memory
+        }
+        startup_cpu_boost = true
+      }
+      env {
+        name  = "AI_SDLC_ENV"
+        value = var.environment
+      }
+      env {
+        name  = "TOOLKIT_PROFILE"
+        value = var.toolkit_profile
+      }
+      env {
+        name  = "GCP_PROJECT"
+        value = var.project_id
+      }
+      env {
+        name  = "SPANNER_INSTANCE"
+        value = google_spanner_instance.sdlc_graph[0].name
+      }
+      env {
+        name  = "SPANNER_DATABASE"
+        value = google_spanner_database.sdlc_graph_db[0].name
+      }
+      env {
+        name = "HITL_HMAC_SECRET"
+        value_source {
+          secret_key_ref {
+            secret  = data.google_secret_manager_secret.hitl_hmac_key[0].secret_id
+            version = "latest"
+          }
+        }
+      }
+      startup_probe {
+        http_get { path = "/healthz" }
+      }
+      liveness_probe {
+        http_get { path = "/healthz" }
+      }
+    }
+  }
+
+  depends_on = [google_secret_manager_secret_iam_member.hitl_hmac_accessor]
+}
+
+# 7b. Dedicated Direct Cloud Run IAP Human Approval UI (`<hitl_service>-ui`, $0 idle scale-to-zero)
+# Shares the same container image, Secret Manager HMAC key & Spanner AuditEvents DB so human reviewers
+# can open the 1-click Approval UI directly in Chrome via Google Sign-In SSO while service-to-service
+# OIDC callers & CLI scripts hit `hitl_policy_gate` cleanly via Cloud Run IAM.
+resource "google_cloud_run_v2_service" "hitl_approval_ui" {
+  provider            = google-beta
+  count               = local.provision_cloud ? 1 : 0
+  name                = "${var.hitl_service_name}-ui"
+  location            = var.gcp_region
+  labels              = var.labels
+  deletion_protection = var.environment == "prod"
+  ingress             = local.enable_alb_waf ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" : "INGRESS_TRAFFIC_ALL"
+  launch_stage        = "BETA"
+  iap_enabled         = !local.enable_alb_waf
+
+  template {
+    service_account = google_service_account.hitl_sa[0].email
+    scaling {
+      min_instance_count = 0
+      max_instance_count = var.cloud_run_max_instances
+    }
+    containers {
+      image = var.hitl_image_digest
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "512Mi"
         }
         startup_cpu_boost = true
       }
@@ -444,6 +515,10 @@ resource "google_cloud_run_v2_service" "unified_mcp_middleware" {
         value = google_cloud_run_v2_service.hitl_policy_gate[0].uri
       }
       env {
+        name  = "HITL_UI_URL"
+        value = google_cloud_run_v2_service.hitl_approval_ui[0].uri
+      }
+      env {
         name  = "TOOLBOX_ANALYST_URL"
         value = google_cloud_run_v2_service.mcp_toolbox_persona["impact-analyst"].uri
       }
@@ -496,13 +571,25 @@ resource "google_cloud_run_v2_service_iam_member" "middleware_authorized_callers
   member   = each.value
 }
 
-resource "google_cloud_run_v2_service_iam_member" "hitl_iap_invoker" {
+resource "google_cloud_run_v2_service_iam_member" "hitl_ui_iap_invoker" {
   count    = local.provision_cloud ? 1 : 0
   project  = var.project_id
   location = var.gcp_region
-  name     = google_cloud_run_v2_service.hitl_policy_gate[0].name
+  name     = google_cloud_run_v2_service.hitl_approval_ui[0].name
   role     = "roles/run.invoker"
   member   = "serviceAccount:service-${data.google_project.current.number}@gcp-sa-iap.iam.gserviceaccount.com"
+}
+
+# Grant Direct Cloud Run IAP access (`roles/iap.httpsResourceAccessor`) strictly to authorized human
+# reviewers (`var.iap_allowed_principals`) for 1-click Google Sign-In SSO in Chrome.
+resource "google_iap_web_cloud_run_service_iam_member" "hitl_ui_iap_accessors" {
+  provider               = google-beta
+  for_each               = local.provision_cloud && !local.enable_alb_waf ? toset(var.iap_allowed_principals) : toset([])
+  project                = var.project_id
+  location               = var.gcp_region
+  cloud_run_service_name = google_cloud_run_v2_service.hitl_approval_ui[0].name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = each.value
 }
 
 resource "google_cloud_run_v2_service_iam_member" "hitl_authorized_callers" {

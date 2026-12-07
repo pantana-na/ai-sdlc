@@ -95,7 +95,9 @@ steps:
 
         if [[ -n "${_HITL_PROPOSAL_ID}" ]]; then
           echo "[HITL Gate] Verifying tamper-evident payload_sha256 for ${_HITL_PROPOSAL_ID} ($${GATE_STAGE})..."
-          HITL_TOKEN="$$(gcloud auth print-identity-token --audiences="${_HITL_GATE_URL}" 2>/dev/null || gcloud auth print-identity-token)"
+          HITL_IAP_AUD="$$(curl -sS -D - -o /dev/null "${_HITL_GATE_URL}/health" | sed -n 's/.*client_id=\([^&[:space:]]*\).*/\1/p' | head -n 1 || true)"
+          HITL_AUD="$${HITL_IAP_AUD:-${_HITL_GATE_URL}}"
+          HITL_TOKEN="$$(gcloud auth print-identity-token --audiences="$${HITL_AUD}" 2>/dev/null || gcloud auth print-identity-token)"
           AI_SDLC_HITL_TOKEN="$${HITL_TOKEN}" python3 _agents/skills/ai_sdlc/scripts/validate_sdlc_gate.py \
             --verify-hitl-gate "$${GATE_STAGE}" \
             --proposal-id "${_HITL_PROPOSAL_ID}" \

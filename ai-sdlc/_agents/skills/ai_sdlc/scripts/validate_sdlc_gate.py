@@ -248,11 +248,32 @@ def verify_external_hitl_gate(
         }
 
     token = auth_token or os.getenv("AI_SDLC_HITL_TOKEN", "").strip()
+    is_iap = False
+    iap_aud = ""
+    if resolved_url.startswith("https://"):
+        try:
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
+            opener = urllib.request.build_opener(_NoRedirect)
+            try:
+                opener.open(f"{resolved_url}/health", timeout=10)
+            except urllib.error.HTTPError as probe_err:
+                loc = probe_err.headers.get("Location", "") if probe_err.headers else ""
+                m = re.search(r"[?&]client_id=([^&\s]+)", loc)
+                if m:
+                    is_iap = True
+                    iap_aud = m.group(1)
+        except Exception:
+            pass
+
     if not token and resolved_url.startswith("https://"):
         gcloud_bin = shutil.which("gcloud")
         if gcloud_bin:
+            target_aud = iap_aud or resolved_url
             proc = subprocess.run(
-                [gcloud_bin, "auth", "print-identity-token", f"--audiences={resolved_url}"],
+                [gcloud_bin, "auth", "print-identity-token", f"--audiences={target_aud}"],
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -271,8 +292,11 @@ def verify_external_hitl_gate(
     endpoint = f"{resolved_url}/v1/hitl/status/{urllib.parse.quote(proposal_id, safe='')}?{query}"
     headers: Dict[str, str] = {"Accept": "application/json"}
     if token:
-        headers["X-Serverless-Authorization"] = f"Bearer {token}"
-        headers["Authorization"] = f"Bearer {os.getenv('HUB_AUTH_TOKEN', '').strip() or 'gcloud-oidc-verified-session'}"
+        if is_iap:
+            headers["Authorization"] = f"Bearer {token}"
+        else:
+            headers["X-Serverless-Authorization"] = f"Bearer {token}"
+            headers["Authorization"] = f"Bearer {os.getenv('HUB_AUTH_TOKEN', '').strip() or 'gcloud-oidc-verified-session'}"
 
     req = urllib.request.Request(endpoint, headers=headers, method="GET")
     try:

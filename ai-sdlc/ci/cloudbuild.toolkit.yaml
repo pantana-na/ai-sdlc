@@ -275,6 +275,7 @@ steps:
         }
         MW_URL="$$(gcloud run services describe "${_MIDDLEWARE_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"
         HITL_URL="$$(gcloud run services describe "${_HITL_SERVICE}" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)')"
+        HITL_UI_URL="$$(gcloud run services describe "${_HITL_SERVICE}-ui" --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" --format='value(status.url)' 2>/dev/null || true)"
         MW_TOKEN="$$(fetch_oidc_token "$${MW_URL}")"
         HITL_TOKEN="$$(fetch_oidc_token "$${HITL_URL}")"
 
@@ -305,7 +306,8 @@ steps:
         echo "Profile: ${_TOOLKIT_PROFILE} | AI Region: ${_AI_REGION} | Models: ${_MODEL_LOCATION}"
         echo "Agent Runtime: $${AGENT_ENGINE_RES} (CodeMender=${_ENABLE_CODEMENDER}, Coder=${_ENABLE_AUTONOMOUS_CODER}, KMS=${_REQUIRE_KMS_SIGNATURE})"
         echo "Unified MCP Facade URL: $${MW_URL}/mcp"
-        echo "HITL Policy Gate URL:   $${HITL_URL}"
+        echo "HITL Policy Gate API:   $${HITL_URL}"
+        echo "HITL Approval UI (SSO): $${HITL_UI_URL}"
         echo "Wire your IDE:"
         echo "  ./scripts/wire-ide.sh --scope user --ide all --mcp-url $${MW_URL}/mcp --verify"
         echo "===================================================================="

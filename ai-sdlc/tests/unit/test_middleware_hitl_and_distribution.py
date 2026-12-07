@@ -704,3 +704,75 @@ def test_hub_sync_handles_empty_json_configs_and_stays_pure_stdlib_without_from_
     )
     assert proc.returncode == 0, f"hub_sync failed without cryptography/yaml: {proc.stderr}"
     assert "PURE_STDLIB_OK" in proc.stdout
+
+
+def test_hub_sync_lite_mode_wires_ide_offline_cleans_stale_mcp_and_verifies_without_gcloud(tmp_path: Path) -> None:
+    import subprocess
+
+    from distribution.hub_sync import verify_lite_workspace
+
+    repo = tmp_path / "lite-app"
+    repo.mkdir()
+    # Pre-seed a user MCP server to verify non-destructive behavior when switching to --lite
+    (repo / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"my-local-db": {"command": "sqlite-mcp"}}}),
+        encoding="utf-8",
+    )
+
+    # First wire cloud mode, then switch to --lite and confirm stale managed MCP entry is pruned
+    hydrate_workspace(
+        toolkit_root=TOOLKIT_ROOT,
+        target_dir=repo,
+        ides=["antigravity", "claude"],
+        mcp_url="https://example.run.app/mcp",
+        scope="repo",
+    )
+    assert "ai-sdlc-unified-mcp" in json.loads((repo / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+
+    lite_manifest = hydrate_workspace(
+        toolkit_root=TOOLKIT_ROOT,
+        target_dir=repo,
+        ides=["antigravity", "claude"],
+        scope="repo",
+        lite=True,
+    )
+    assert lite_manifest["mode"] == "lite"
+    assert lite_manifest["mcp_url"] is None
+    assert lite_manifest["wired_ides"] == {}
+    assert set(lite_manifest["wired_hooks"].keys()) == {"antigravity", "claude"}
+
+    claude_servers = json.loads((repo / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+    assert "ai-sdlc-unified-mcp" not in claude_servers
+    assert "my-local-db" in claude_servers
+
+    vres = verify_lite_workspace(repo, repo, "repo", lite_manifest["wired_hooks"])
+    assert vres["ok"] is True
+    assert vres["skills_count"] == 10
+    assert vres["policy_guard_self_test"] == "DENY_OK"
+
+    # End-to-end CLI invocation via wire-ide.sh --lite --verify (zero gcloud needed)
+    cli_repo = tmp_path / "lite-cli-app"
+    cli_repo.mkdir()
+    res = subprocess.run(
+        [
+            str(TOOLKIT_ROOT / "scripts" / "wire-ide.sh"),
+            "--lite",
+            "--scope",
+            "repo",
+            "--target-dir",
+            str(cli_repo),
+            "--ide",
+            "all",
+            "--verify",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"wire-ide.sh --lite --verify failed: {res.stderr}\n{res.stdout}"
+    assert "Lite Offline Verification PASSED" in res.stdout
+
+    # Uninstall cleans up .ai-sdlc/scripts as well as hooks, skills & rules
+    uninstall_workspace(target_dir=cli_repo, scope="repo")
+    assert not (cli_repo / ".ai-sdlc" / "scripts").exists()
+    assert not (cli_repo / ".ai-sdlc" / "hooks").exists()

@@ -225,6 +225,7 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
     roles/config.agent \
     roles/artifactregistry.admin \
     roles/run.admin \
+    roles/iap.admin \
     roles/spanner.admin \
     roles/secretmanager.admin \
     roles/cloudkms.admin \

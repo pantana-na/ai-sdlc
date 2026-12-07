@@ -18,7 +18,7 @@ The **Enterprise AI-SDLC Toolkit** (packaged under **[`./ai-sdlc/`](./ai-sdlc/)*
 - **Zero-Trust Cloud Run Plane (`cloud_run` — Zero `allUsers`):**
   - **Unified MCP Gateway & KMS-Signed Marketplace Middleware (`/mcp`):** Exposes all **9 MCP tools** (`search_catalog`, `load_verified_skill`, `query_governing_policies`, `analyze_blast_radius`, `propose_adr_or_spec_sync`, `run_codemender_audit`, `run_autonomous_pr_task`, `open_phase_gate`, `get_hitl_approval_status` — `approve` is **never** exposed via MCP) connected live to the 3 per-persona MCP Toolboxes, `agent_runtime`, and the HITL Gate, plus `POST /v1/specs/sync` (Zero-Spanner-IAM multi-repo spec sync with Model Armor/DLP screening, content-hash-cached 768-dim embeddings & orphan chunk pruning), `GET /v1/catalog`, `GET /v1/skills/{name}.zip` (`X-AI-SDLC-KMS-Signature`), and `GET /v1/kms/public-key`.
   - **3 Isolated Per-Persona Cloud Run MCP Toolbox Services:** `impact-analyst`, `sdd-curator`, and `security-auditor`, actively routed over MCP JSON-RPC (`/mcp` + OIDC) with per-persona least-privilege Service Accounts and per-secret YAMLs.
-  - **Externalized HITL Policy Gate (Inter-Phase Gates + One-Click Approval UI):** Mounts its HMAC-SHA256 signing key from Secret Manager (`HITL_HMAC_SECRET`), persists proposals, approvals & idempotency records in Cloud Spanner `AuditEvents`, enforces tamper-evident `payload_sha256` across all 4 inter-phase transitions (`GATE_1_INCEPTION`, `GATE_2A_PRE_CODE`, `GATE_2_OPERATION`, `GATE_3_PROD_DEPLOY`) with profile-aware strictness (`lite` local fallback / `standard` audited / `sovereign`+`prod` four-eyes control), and exposes `/v1/hitl/{propose,approve,verify,status}` + one-click HTML Approval UI (`GET/POST /ui/approve/{proposal_id}`) + `./scripts/hitl-approve.sh`.
+  - **Externalized HITL Policy Gate (API + Dedicated Direct Cloud Run IAP Approval UI):** Splits cleanly into `ai-sdlc-hitl-gate-<env>` (Cloud Run IAM API for MCP `open_phase_gate`, `get_hitl_approval_status`, CI `--verify-hitl-gate`, and `./scripts/hitl-approve.sh`) and `ai-sdlc-hitl-gate-<env>-ui` (**Direct Cloud Run IAP `iap_enabled = true`** + `roles/iap.httpsResourceAccessor` for `IAP_ALLOWED_PRINCIPALS`, scale-to-zero \$0 idle, 1-click Google Sign-In SSO directly in Chrome). Both share Secret Manager `HITL_HMAC_SECRET` and Cloud Spanner `AuditEvents`, enforcing tamper-evident `payload_sha256` across `GATE_1_INCEPTION`, `GATE_2A_PRE_CODE`, `GATE_2_OPERATION`, and `GATE_3_PROD_DEPLOY` with profile-aware strictness (`lite` local fallback / `standard` audited / `sovereign`+`prod` four-eyes control).
 - **4-Point SAIF 2.0 Defense-in-Depth:** Live Google Cloud Model Armor (`sanitizeUserPrompt` / `sanitizeModelResponse`) + bound Cloud DLP (`sdpSettings`) across `before_agent`, `before_model`, `after_tool` (Indirect PIJ), and `after_model` (URL allowlist), plus **Dual-Mode CI SAST** (`cm find` when allowlisted, or explicit `SAST_MODE=FALLBACK_STATIC` via Ruff Bandit `--select S` + optional `semgrep`/`trivy`), **SLSA Level 3** provenance via Container Analysis, and **Cloud KMS ECDSA P-256** skill signing.
 - **1-Command 4-IDE Wiring (`wire-ide.sh` / `hub_sync.py`):** Atomically wires **Google Antigravity**, **Claude Code**, **VS Code / GitHub Copilot**, and **OpenAI Codex** with auto-registered fail-closed `PreToolUse` hooks, non-destructive `AGENTS.md` managed blocks, and a zero-dependency Stdio-to-HTTP OIDC bridge (`mcp_oidc_bridge.py`).
 
@@ -44,7 +44,7 @@ The **Enterprise AI-SDLC Toolkit** (packaged under **[`./ai-sdlc/`](./ai-sdlc/)*
 | **Target IDEs (`--ide`)** | `all` *(default)* \| `antigravity` \| `claude` \| `copilot` \| `codex` | Comma-separated selection; merges non-destructively while preserving all existing user MCP servers, user hooks, and user `AGENTS.md` content. |
 | **MCP Transport (`--transport` / `--use-proxy`)** | `auto` *(default)* \| `bridge` \| `http` \| `--use-proxy` | **`auto` / `bridge`** *(Zero-Proxy)*: Wires `mcp_oidc_bridge.py` (`command: "python3"`), which auto-refreshes `gcloud auth print-identity-token` on every call—no open proxy terminal required.<br>**`--use-proxy` / `http`**: Wires Streamable HTTP to `http://127.0.0.1:8080/mcp` for use with `gcloud run services proxy`. |
 | **Skill Source** | Local toolkit *(default)* \| `--from-hub --kms-public-key <PEM>` | **`--from-hub`**: Pulls versioned `.zip` skill bundles directly from the deployed `/v1/catalog` & `/v1/skills/{name}.zip` endpoints and verifies their **Cloud KMS ECDSA P-256** signatures fail-closed before extracting (with Zip-Slip protection). |
-| **Lifecycle Flags** | `--env nonprod\|prod`, `--verify`, `--upgrade`, `--uninstall` | **`--env`**: Auto-discovers live Cloud Run URL via `scripts/ide-wiring.json` + `gcloud`.<br>**`--verify`**: Checks `gcloud` auth + live `/health` + live `POST /mcp` (`tools/list`).<br>**`--upgrade`**: Re-hydrates and cleanly prunes retired managed skills (keeps user skills).<br>**`--uninstall`**: Reversibly removes **only** toolkit-managed MCP keys, hooks, skills & `AGENTS.md` blocks. |
+| **Lifecycle Flags** | `--lite`, `--env nonprod\|prod`, `--verify`, `--upgrade`, `--uninstall` | **`--lite`**: Offline IDE-only Tier-0 wiring (rules, 10 skills, `AGENTS.md`, `policy_guard.py` hooks — zero cloud MCP or `gcloud` required; skips/prunes managed MCP entries and runs local self-test on `--verify`).<br>**`--env`**: Auto-discovers live Cloud Run URL via `scripts/ide-wiring.json` + `gcloud`.<br>**`--verify`**: Checks `gcloud` auth + live `/health` + live `POST /mcp` (`tools/list`), or local hook/skill check in `--lite`.<br>**`--upgrade`**: Re-hydrates and cleanly prunes retired managed skills.<br>**`--uninstall`**: Reversibly removes **only** toolkit-managed MCP keys, hooks, scripts, skills & `AGENTS.md` blocks. |
 
 ---
 
@@ -190,6 +190,9 @@ cd ai-sdlc/ai-sdlc
   --mcp-url "https://<YOUR_MIDDLEWARE_SERVICE_URL>/mcp" \
   --verify
 
+# Or run 100% offline / IDE-only (--lite, $0 cloud, no gcloud or GCP project required):
+./scripts/wire-ide.sh --lite --scope repo --target-dir /path/to/your-app-repo --ide all --verify
+
 # Upgrade later (re-hydrates & prunes retired skills cleanly):
 git pull && ./scripts/wire-ide.sh --scope user --ide all --mcp-url "https://<YOUR_MIDDLEWARE_SERVICE_URL>/mcp" --upgrade --verify
 
@@ -221,7 +224,7 @@ git pull && ./scripts/wire-ide.sh --scope user --ide all --mcp-url "https://<YOU
 ```bash
 cd ai-sdlc
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/pytest -v                                                                  # 61 Unit + Hypothesis PBT tests
+.venv/bin/pytest -v                                                                  # 63 Unit + Hypothesis PBT tests
 .venv/bin/ruff check scripts/ spanner/ services/ agents/ sandboxes/ distribution/ evals/ tests/  # Lint + Bandit S-rules
 ./scripts/verify_zero_residual.sh --env nonprod --dry-run                            # Zero-residual teardown audit
 ```

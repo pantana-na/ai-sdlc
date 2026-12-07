@@ -132,6 +132,16 @@ If you ran `deploy.sh` locally (so `scripts/ide-wiring.json` exists), omit `--mc
   --from-hub --kms-public-key /path/to/kms-p256-pub.pem --verify
 ```
 
+#### Path D — Offline IDE-Only Mode (`--lite`, \$0 Cloud / No `gcloud` Required)
+Want to use the 3-Phase AI-SDLC, 10 consolidated skills, local WAF/SAIF fallback baseline (`LOCAL_FALLBACK_DEGRADED`), slim `specs/` scaffolding, `validate_sdlc_gate.py --profile lite`, local `ask_question` phase gates, and fail-closed `policy_guard.py` hooks without deploying any GCP infrastructure?
+```bash
+# Repo-scoped offline IDE wiring (pure Python stdlib — no .venv, no gcloud):
+./scripts/wire-ide.sh --lite --scope repo --target-dir /path/to/your-app-repo --ide all --verify
+
+# Or global workstation offline wiring:
+./scripts/wire-ide.sh --lite --scope user --ide all --verify
+```
+
 ---
 
 ### What `wire-ide.sh` Configures (Non-Destructive & Reversible)
@@ -187,11 +197,13 @@ curl -s -o /dev/null -w "Unauthenticated HTTP %{http_code}\n" "${LIVE_MW_URL}/mc
    - **Step 2:** CodeMender SAST gate (`cm find` or `SAST_MODE=FALLBACK_STATIC` via Ruff Bandit `--select S`).
    - **Step 2b:** Tamper-evident HITL Gate SHA-256 verification (`validate_sdlc_gate.py --verify-hitl-gate`, mandatory `GATE_3_PROD_DEPLOY` on `prod` with four-eyes enforcement in `sovereign`/`prod`).
    - **Step 3 (Zero Spanner IAM):** Automatically posts `specs/{discovery,baseline,features,plan}/*.md` to `POST ${_MIDDLEWARE_URL}/v1/specs/sync` via OIDC (`roles/run.invoker` only), populating multi-repo `<repo>::<spec_id>` nodes, `SpecDefinesService`, `ChunkEntityMentions`, content-hash-cached 768-dim `gemini-embedding-001` vectors, and pruning orphaned chunks.
-2. **Human HITL Gate Approval (One-Click UI or 1-Line CLI):**
-   - When the IDE agent opens `GATE_1_INCEPTION`, `GATE_2A_PRE_CODE`, `GATE_2_OPERATION`, or `GATE_3_PROD_DEPLOY` via MCP `open_phase_gate`, approve via the returned `/ui/approve/{proposal_id}` page **or**:
+2. **Human HITL Gate Approval (One-Click Browser SSO UI or 1-Line CLI):**
+   - `ai-sdlc-hitl-gate-<env>-ui` runs with **Direct Cloud Run IAP (`iap_enabled = true`)** and grants `roles/iap.httpsResourceAccessor` strictly to `IAP_ALLOWED_PRINCIPALS` (scale-to-zero \$0 idle), while `ai-sdlc-hitl-gate-<env>` serves Cloud Run IAM API/CLI traffic — both sharing Secret Manager `HITL_HMAC_SECRET` and Cloud Spanner `AuditEvents`.
+   - When the IDE agent opens `GATE_1_INCEPTION`, `GATE_2A_PRE_CODE`, `GATE_2_OPERATION`, or `GATE_3_PROD_DEPLOY` via MCP `open_phase_gate`, click the returned `approval_ui_url` directly in your browser (1-click Google Sign-In SSO) **or** run:
      ```bash
      ./scripts/hitl-approve.sh <PROPOSAL_ID> --reason "Reviewed SDD & WAF/SAIF compliance"
      ```
+   - *(In `--lite` offline mode, no cloud HITL gate is used — human sign-off uses local IDE `ask_question` and `validate_sdlc_gate.py --profile lite`.)*
    - Manual ad-hoc spec sync (optional outside CI):
      ```bash
      ./scripts/sync-specs.sh --repo org/my-service --middleware-url "https://<LIVE_MW_URL>"
@@ -202,7 +214,7 @@ curl -s -o /dev/null -w "Unauthenticated HTTP %{http_code}\n" "${LIVE_MW_URL}/mc
 ## 5. Local Verification & Zero-Residual Teardown Audit
 ```bash
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/pytest -v                         # 61 Deterministic Unit + Hypothesis PBT tests
+.venv/bin/pytest -v                         # 63 Deterministic Unit + Hypothesis PBT tests
 .venv/bin/ruff check .                      # Static quality check (0 errors)
 ./scripts/verify_zero_residual.sh --env nonprod --project "${PROJECT_ID}" --region "${REGION}"
 ```

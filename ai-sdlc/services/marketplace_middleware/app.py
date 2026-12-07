@@ -600,6 +600,53 @@ async def _invoke_agent_runtime(target_agent: str, prompt: str, session_id: str)
     return {"status": "OK", "target_agent": target_agent, "agent_output": unwrapped}
 
 
+_HITL_AUDIENCE_CACHE: dict[str, tuple[str, bool]] = {}
+
+
+def _resolve_hitl_audience(hitl_url: str) -> tuple[str, bool]:
+    """Return `(oidc_audience, is_iap_protected)` for `hitl_policy_gate`.
+
+    When Direct Cloud Run IAP (`iap_enabled = true`) is active, an unauthenticated
+    probe returns HTTP 302 with `client_id=<IAP_CLIENT_ID>` in the `Location` header.
+    """
+    explicit = os.getenv("HITL_IAP_AUDIENCE", "").strip()
+    if explicit:
+        return explicit, True
+    cached = _HITL_AUDIENCE_CACHE.get(hitl_url)
+    if cached is not None:
+        return cached
+    if not hitl_url.startswith("https://"):
+        return hitl_url, False
+    try:
+        resp = httpx.get(f"{hitl_url}/health", follow_redirects=False, timeout=10.0)
+        loc = resp.headers.get("location", "")
+        if resp.status_code in (301, 302, 303, 307, 308):
+            m = re.search(r"[?&]client_id=([^&\s]+)", loc)
+            if m:
+                res = (m.group(1), True)
+                _HITL_AUDIENCE_CACHE[hitl_url] = res
+                return res
+    except (httpx.HTTPError, ValueError):
+        return hitl_url, False
+    res = (hitl_url, False)
+    _HITL_AUDIENCE_CACHE[hitl_url] = res
+    return res
+
+
+def _hitl_auth_headers(hitl_url: str, *, include_json: bool = False) -> dict[str, str]:
+    headers: dict[str, str] = {"Content-Type": "application/json"} if include_json else {}
+    if hitl_url.startswith("https://"):
+        audience, is_iap = _resolve_hitl_audience(hitl_url)
+        id_token = _mint_cloud_run_id_token(audience)
+        if is_iap:
+            # Direct Cloud Run IAP validates Authorization Bearer token and injects X-Goog-IAP-JWT-Assertion
+            headers["Authorization"] = f"Bearer {id_token}"
+        else:
+            headers["X-Serverless-Authorization"] = f"Bearer {id_token}"
+            headers["Authorization"] = f"Bearer {os.getenv('HUB_AUTH_TOKEN', '').strip() or 'gcloud-oidc-verified-session'}"
+    return headers
+
+
 async def _open_hitl_phase_gate(args: dict[str, Any]) -> dict[str, Any]:
     """Open an externalized HITL phase gate proposal on `hitl_policy_gate` (NEVER self-approves)."""
     hitl_url = os.getenv("HITL_GATE_URL", "").strip().rstrip("/")
@@ -623,11 +670,7 @@ async def _open_hitl_phase_gate(args: dict[str, Any]) -> dict[str, Any]:
             "reason": "HITL_GATE_URL not configured (lite/offline profile); fall back to local ask_question sign-off.",
         }
 
-    headers: dict[str, str] = {"Content-Type": "application/json"}
-    if hitl_url.startswith("https://"):
-        id_token = _mint_cloud_run_id_token(hitl_url)
-        headers["X-Serverless-Authorization"] = f"Bearer {id_token}"
-        headers["Authorization"] = f"Bearer {os.getenv('HUB_AUTH_TOKEN', '').strip() or 'gcloud-oidc-verified-session'}"
+    headers = await asyncio.to_thread(_hitl_auth_headers, hitl_url, include_json=True)
 
     body = {
         "proposal_id": proposal_id,
@@ -643,6 +686,10 @@ async def _open_hitl_phase_gate(args: dict[str, Any]) -> dict[str, Any]:
         if resp.status_code >= 400:
             return {"status": "UPSTREAM_ERROR", "http_status": resp.status_code, "detail": resp.text[:400]}
         data = resp.json()
+        ui_base = (os.getenv("HITL_UI_URL") or hitl_url).strip().rstrip("/")
+        ui_path = str(data.get("approval_ui_path") or "")
+        if ui_path:
+            data["approval_ui_url"] = f"{ui_base}{ui_path}"
         data.setdefault("approval_ui_url", f"{hitl_url}/ui/approve/{proposal_id}")
         data.setdefault("approval_cli_command", f"./scripts/hitl-approve.sh {proposal_id}")
         return data
@@ -658,10 +705,7 @@ async def _query_hitl_status(proposal_id: str) -> dict[str, Any]:
             "reason": "HITL_GATE_URL not configured in middleware environment",
         }
 
-    headers: dict[str, str] = {}
-    if hitl_url.startswith("https://"):
-        id_token = _mint_cloud_run_id_token(hitl_url)
-        headers["Authorization"] = f"Bearer {id_token}"
+    headers = await asyncio.to_thread(_hitl_auth_headers, hitl_url, include_json=False)
 
     async with httpx.AsyncClient(timeout=20.0) as client:
         resp = await client.get(f"{hitl_url}/v1/hitl/status/{proposal_id}", headers=headers)

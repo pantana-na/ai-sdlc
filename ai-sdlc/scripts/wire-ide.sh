@@ -8,6 +8,7 @@
 #   --ide all|antigravity|claude|copilot|codex
 #   --env nonprod|prod       Auto-discover live Cloud Run URL from ide-wiring.json + gcloud
 #   --mcp-url <URL>          Explicit Unified MCP Gateway URL override
+#   --lite                   IDE-only offline Tier-0 mode (rules, 10 skills, AGENTS.md & hooks; zero cloud MCP/gcloud)
 #   --use-proxy              Wire to local `gcloud run services proxy` (http://127.0.0.1:8080/mcp)
 #   --proxy-port <PORT>      Local proxy port (default: 8080)
 #   --from-hub               Pull & Cloud KMS P-256 verify skill ZIPs from live hub
@@ -38,9 +39,9 @@ while [[ $# -gt 0 ]]; do
     --proxy-port) EXTRA_ARGS+=("--proxy-port" "$2"); shift 2 ;;
     --transport) EXTRA_ARGS+=("--transport" "$2"); shift 2 ;;
     --kms-public-key) EXTRA_ARGS+=("--kms-public-key" "$2"); shift 2 ;;
-    --use-proxy|--from-hub|--verify|--upgrade|--uninstall) EXTRA_ARGS+=("$1"); shift ;;
+    --lite|--use-proxy|--from-hub|--verify|--upgrade|--uninstall) EXTRA_ARGS+=("$1"); shift ;;
     -h|--help)
-      echo "Usage: $0 [--scope repo|user] [--target-dir DIR] [--ide all|antigravity|claude|copilot|codex] [--env nonprod|prod] [--mcp-url URL | --use-proxy] [--from-hub --kms-public-key PEM] [--verify] [--upgrade] [--uninstall]"
+      echo "Usage: $0 [--scope repo|user] [--target-dir DIR] [--ide all|antigravity|claude|copilot|codex] [--lite | --env nonprod|prod | --mcp-url URL | --use-proxy] [--from-hub --kms-public-key PEM] [--verify] [--upgrade] [--uninstall]"
       exit 0
       ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;

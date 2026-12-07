@@ -51,6 +51,11 @@ def test_cloudbuild_and_dockerfiles_enforce_slsa_l3_nonroot_and_no_curl_sh() -> 
     assert "spanner/sync/spanner_sync.py" not in cb_app
     tf_main = (TOOLKIT_ROOT / "terraform" / "main.tf").read_text(encoding="utf-8")
     assert 'name  = "TOOLKIT_PROFILE"' in tf_main
+    assert "iap_enabled" in tf_main
+    assert "google_iap_web_cloud_run_service_iam_member" in tf_main
+    assert "roles/iap.httpsResourceAccessor" in tf_main
+    deploy_sh = (TOOLKIT_ROOT / "scripts" / "deploy.sh").read_text(encoding="utf-8")
+    assert "roles/iap.admin" in deploy_sh
     for cb in (cb_toolkit, cb_app):
         assert "SAST_MODE=FALLBACK_STATIC" in cb
         assert "ruff check --select S" in cb

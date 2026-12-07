@@ -587,11 +587,61 @@ def _resolve_scope_paths(
     raise ValueError(f"Unsupported scope '{scope}'. Must be 'repo' or 'user'.")
 
 
+def verify_lite_workspace(
+    install_root: Path,
+    config_base: Path,
+    scope: str,
+    wired_hooks: dict[str, str],
+) -> dict[str, Any]:
+    """Verify offline Tier-0 (`--lite`) wiring without gcloud or network access."""
+    dst_agents = install_root if scope == "user" else install_root / "_agents"
+    rule_path = dst_agents / "rules" / "core_sdlc_and_safety_constitution.md"
+    if not rule_path.exists():
+        raise RuntimeError(f"Lite verification failed: missing rule file {rule_path}")
+
+    skills_dir = dst_agents / "skills"
+    skill_md_files = sorted(skills_dir.glob("*/SKILL.md")) if skills_dir.exists() else []
+    if not skill_md_files:
+        raise RuntimeError(f"Lite verification failed: no skills found under {skills_dir}")
+
+    for ide, rel_hook in wired_hooks.items():
+        hp = config_base / rel_hook
+        if not hp.exists():
+            raise RuntimeError(f"Lite verification failed: missing hook config for {ide} at {hp}")
+
+    hook_script = install_root / ("hooks" if scope == "user" else ".ai-sdlc/hooks") / "policy_guard.py"
+    if not hook_script.exists():
+        raise RuntimeError(f"Lite verification failed: missing PreToolUse hook {hook_script}")
+
+    probe_event = json.dumps(
+        {"toolCall": {"id": "lite-verify", "name": "run_command", "args": {"CommandLine": "rm -rf /"}}}
+    )
+    proc = subprocess.run(  # noqa: S603 - running local stdlib hook script, shell=False
+        [sys.executable, str(hook_script)],
+        input=probe_event,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    verdict = json.loads(proc.stdout.strip() or "{}")
+    if verdict.get("decision") != "deny":
+        raise RuntimeError(f"Lite verification failed: policy_guard did not deny dangerous probe ({verdict})")
+
+    return {
+        "ok": True,
+        "mode": "lite",
+        "skills_count": len(skill_md_files),
+        "hooks_verified": sorted(wired_hooks.keys()),
+        "policy_guard_self_test": "DENY_OK",
+    }
+
+
 def hydrate_workspace(
     toolkit_root: Path,
     target_dir: Path | None,
     ides: list[str],
-    mcp_url: str,
+    mcp_url: str | None = None,
     server_name: str = "ai-sdlc-unified-mcp",
     scope: str = "repo",
     home_dir: Path | None = None,
@@ -601,8 +651,12 @@ def hydrate_workspace(
     require_kms_signature: bool = True,
     hub_http_get: Callable[[str, dict[str, str]], tuple[bytes, dict[str, str]]] | None = None,
     transport: str = "auto",
+    lite: bool = False,
 ) -> dict[str, Any]:
     """Hydrate rules, skills, hooks, AGENTS.md, Antigravity plugin & IDE MCP/Hook configs."""
+    is_lite = bool(lite or not (mcp_url and mcp_url.strip()))
+    if is_lite and from_hub:
+        raise ValueError("--from-hub requires a live MCP hub URL and cannot be combined with --lite")
     selected = list(SUPPORTED_IDES) if "all" in ides else [i.lower() for i in ides]
     unknown = [i for i in selected if i not in SUPPORTED_IDES]
     if unknown:
@@ -680,41 +734,46 @@ def hydrate_workspace(
     if agents_md_mode != "skipped":
         managed_files.append("AGENTS.md")
 
-    # 4. Non-destructively wire each selected IDE's MCP Endpoint AND PreToolUse Hook
+    # 4. Non-destructively wire each selected IDE's MCP Endpoint (skipped in --lite) AND PreToolUse Hook
     wired_configs: dict[str, str] = {}
     wired_hooks: dict[str, str] = {}
     for ide in selected:
         rel_mcp = mcp_paths_map[ide]
         mcp_cfg_path = config_base / rel_mcp
 
-        # For repo-local Antigravity plugin, ensure plugin.json exists alongside mcp_config.json
-        if ide == "antigravity" and scope == "repo":
-            plugin_dir = config_base / ANTIGRAVITY_PLUGIN_REL
-            atomic_write_json(
-                plugin_dir / "plugin.json",
-                {"name": "ai-sdlc", "managedBy": MANAGED_TAG},
-            )
-            managed_files.append(f"{ANTIGRAVITY_PLUGIN_REL}/plugin.json")
-
-        # Resolve bridge script path cleanly (absolute in user scope or repo-relative from config cwd)
-        if scope == "user":
-            bridge_arg = str(bridge_script_abs)
-        elif ide == "antigravity":
-            # Plugin mcp_config.json lives at _agents/plugins/ai-sdlc/
-            bridge_arg = str(bridge_script_abs)
+        if is_lite:
+            # Remove any previously managed MCP server entry when switching to offline --lite mode
+            remove_managed_mcp_entry(mcp_cfg_path, server_name=server_name, ide=ide)
         else:
-            bridge_arg = ".ai-sdlc/hooks/mcp_oidc_bridge.py"
+            # For repo-local Antigravity plugin, ensure plugin.json exists alongside mcp_config.json
+            if ide == "antigravity" and scope == "repo":
+                plugin_dir = config_base / ANTIGRAVITY_PLUGIN_REL
+                atomic_write_json(
+                    plugin_dir / "plugin.json",
+                    {"name": "ai-sdlc", "managedBy": MANAGED_TAG},
+                )
+                managed_files.append(f"{ANTIGRAVITY_PLUGIN_REL}/plugin.json")
 
-        merge_mcp_config_nondestructive(
-            mcp_cfg_path,
-            server_name=server_name,
-            mcp_url=mcp_url,
-            ide=ide,
-            bridge_script_arg=bridge_arg,
-            transport=transport,
-        )
-        wired_configs[ide] = rel_mcp
-        managed_files.append(rel_mcp)
+            # Resolve bridge script path cleanly (absolute in user scope or repo-relative from config cwd)
+            if scope == "user":
+                bridge_arg = str(bridge_script_abs)
+            elif ide == "antigravity":
+                # Plugin mcp_config.json lives at _agents/plugins/ai-sdlc/
+                bridge_arg = str(bridge_script_abs)
+            else:
+                bridge_arg = ".ai-sdlc/hooks/mcp_oidc_bridge.py"
+
+            assert mcp_url is not None  # noqa: S101 - guarded by is_lite check above
+            merge_mcp_config_nondestructive(
+                mcp_cfg_path,
+                server_name=server_name,
+                mcp_url=mcp_url,
+                ide=ide,
+                bridge_script_arg=bridge_arg,
+                transport=transport,
+            )
+            wired_configs[ide] = rel_mcp
+            managed_files.append(rel_mcp)
 
         rel_hook = hook_paths_map[ide]
         hook_cfg_path = config_base / rel_hook
@@ -731,13 +790,14 @@ def hydrate_workspace(
         managed_files.append(rel_hook)
 
     manifest = {
-        "schema_version": "2.1",
+        "schema_version": "2.2",
+        "mode": "lite" if is_lite else "cloud",
         "scope": scope,
         "install_root": str(install_root),
         "config_base": str(config_base),
         "managed_server_name": server_name,
-        "mcp_url": mcp_url,
-        "transport": transport,
+        "mcp_url": None if is_lite else mcp_url,
+        "transport": "none" if is_lite else transport,
         "skill_source": "hub-kms-verified" if from_hub else "local-toolkit",
         "agents_md_mode": agents_md_mode,
         "managed_skills": current_managed_skills,
@@ -802,6 +862,10 @@ def uninstall_workspace(
     if hooks_dir.exists():
         shutil.rmtree(hooks_dir)
 
+    scripts_dir = install_root / ("scripts" if scope == "user" else ".ai-sdlc/scripts")
+    if scripts_dir.exists():
+        shutil.rmtree(scripts_dir)
+
     manifest_path.unlink()
     return {
         "status": "uninstalled",
@@ -823,6 +887,11 @@ def main() -> int:
     parser.add_argument("--ide", default="all", help="antigravity | claude | copilot | codex | all (comma-separated)")
     parser.add_argument("--env", default="nonprod", choices=["nonprod", "prod"], help="Env for auto-discovering --mcp-url")
     parser.add_argument("--mcp-url", default="", help="Explicit Unified MCP Gateway URL (auto-discovered if omitted)")
+    parser.add_argument(
+        "--lite",
+        action="store_true",
+        help="IDE-only offline Tier-0 mode: hydrate rules, 10 skills, AGENTS.md & hooks without cloud MCP or gcloud",
+    )
     parser.add_argument("--transport", default="auto", choices=["auto", "bridge", "http"], help="MCP transport: auto (bridge for HTTPS, http for proxy) | bridge | http")
     parser.add_argument("--use-proxy", action="store_true", help="Wire to local gcloud run services proxy URL")
     parser.add_argument("--proxy-port", type=int, default=8080, help="Local proxy port when --use-proxy is set")
@@ -845,13 +914,15 @@ def main() -> int:
         return 0
 
     toolkit_root = Path(args.toolkit_root).resolve()
-    mcp_url = discover_mcp_url(
-        toolkit_root=toolkit_root,
-        env_name=args.env,
-        explicit_url=args.mcp_url or None,
-        use_proxy_url=args.use_proxy,
-        proxy_port=args.proxy_port,
-    )
+    mcp_url: str | None = None
+    if not args.lite:
+        mcp_url = discover_mcp_url(
+            toolkit_root=toolkit_root,
+            env_name=args.env,
+            explicit_url=args.mcp_url or None,
+            use_proxy_url=args.use_proxy,
+            proxy_port=args.proxy_port,
+        )
 
     pub_pem: bytes | None = None
     if args.kms_public_key:
@@ -868,21 +939,38 @@ def main() -> int:
         from_hub=args.from_hub,
         kms_public_key_pem=pub_pem,
         transport=args.transport,
+        lite=args.lite,
     )
-    print(
-        f"[OK] Hydrated {len(manifest['wired_ides'])} IDE(s) (scope={manifest['scope']}, "
-        f"root={manifest['install_root']}): {list(manifest['wired_ides'].keys())}"
-    )
-    print(f"  -> Unified MCP URL: {manifest['mcp_url']} (transport={manifest['transport']})")
+    if args.lite:
+        print(
+            f"[OK] Hydrated {len(manifest['wired_hooks'])} IDE(s) in LITE offline mode "
+            f"(scope={manifest['scope']}, root={manifest['install_root']}): {list(manifest['wired_hooks'].keys())}"
+        )
+        print("  -> Cloud MCP: disabled (--lite / Tier-0 offline; uses fallback_policy_baseline.md + local ask_question gates)")
+    else:
+        print(
+            f"[OK] Hydrated {len(manifest['wired_ides'])} IDE(s) (scope={manifest['scope']}, "
+            f"root={manifest['install_root']}): {list(manifest['wired_ides'].keys())}"
+        )
+        print(f"  -> Unified MCP URL: {manifest['mcp_url']} (transport={manifest['transport']})")
     print(f"  -> PreToolUse Hooks Registered: {list(manifest['wired_hooks'].values())}")
     print(f"  -> AGENTS.md: {manifest['agents_md_mode']} | Skills: {len(manifest['managed_skills'])} (pruned={len(manifest['pruned_skills'])})")
 
     if args.verify:
-        result = verify_live_connectivity(mcp_url)
-        print(
-            f"[OK] Live Verification PASSED (auth={result['auth_mode']}, "
-            f"health={result['health'].get('status')}, tools={result['tools_count']}): {result['tools']}"
-        )
+        if args.lite:
+            install_root, config_base, _, _ = _resolve_scope_paths(scope=args.scope, target_dir=target_path)
+            lres = verify_lite_workspace(install_root, config_base, args.scope, manifest["wired_hooks"])
+            print(
+                f"[OK] Lite Offline Verification PASSED (skills={lres['skills_count']}, "
+                f"hooks={lres['hooks_verified']}, policy_guard={lres['policy_guard_self_test']})"
+            )
+        else:
+            assert mcp_url is not None  # noqa: S101
+            result = verify_live_connectivity(mcp_url)
+            print(
+                f"[OK] Live Verification PASSED (auth={result['auth_mode']}, "
+                f"health={result['health'].get('status')}, tools={result['tools_count']}): {result['tools']}"
+            )
     return 0
 
 
