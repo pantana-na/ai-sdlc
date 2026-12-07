@@ -776,3 +776,79 @@ def test_hub_sync_lite_mode_wires_ide_offline_cleans_stale_mcp_and_verifies_with
     uninstall_workspace(target_dir=cli_repo, scope="repo")
     assert not (cli_repo / ".ai-sdlc" / "scripts").exists()
     assert not (cli_repo / ".ai-sdlc" / "hooks").exists()
+
+
+def test_specs_sync_multi_branch_apis_edges_docs_and_branch_delete_endpoints(monkeypatch) -> None:
+    import services.marketplace_middleware.app as mw_mod
+
+    monkeypatch.delenv("SPANNER_INSTANCE", raising=False)
+    monkeypatch.delenv("MODEL_ARMOR_TEMPLATE_ID", raising=False)
+    client = TestClient(mw_mod.app)
+    auth = {"Authorization": "Bearer verified-oidc-test-token-12345"}
+
+    # Feature branch sync isolates key as org/world-sim@feat/sim-v2::... and reports Apis + edges
+    feat_resp = client.post(
+        "/v1/specs/sync",
+        headers=auth,
+        json={
+            "repo": "org/world-sim",
+            "branch": "feat/sim-v2",
+            "commit_sha": "abc9999",
+            "include_docs": True,
+            "files": [
+                {
+                    "path": "specs/features/SPEC-20261207-SIM.md",
+                    "content": (
+                        "---\n"
+                        "spec_id: SPEC-20261207-SIM\n"
+                        "repo: org/world-sim\n"
+                        "services: [svc-world-sim, svc-sim-ui]\n"
+                        "apis: [world-sim-rest-v1]\n"
+                        "calls_apis:\n"
+                        "  - service_id: svc-sim-ui\n"
+                        "    api_id: world-sim-rest-v1\n"
+                        "requirements: [WAF-01, SAIF-RAC]\n"
+                        "---\n# Sim\n## Body\nFeature branch spec.\n"
+                    ),
+                },
+                {"path": "docs/sim-architecture.md", "content": "# Arch\n## Diagram\nCloud Run.\n"},
+            ],
+        },
+    )
+    assert feat_resp.status_code == 200
+    fbody = feat_resp.json()
+    assert fbody["spec_ids"] == ["org/world-sim@feat/sim-v2::SPEC-20261207-SIM"]
+    assert fbody["api_ids"] == ["world-sim-rest-v1"]
+    assert fbody["counts"]["Apis"] == 1
+    assert fbody["counts"]["ServiceCallsApi"] == 1
+    assert fbody["counts"]["ReqAppliesToService"] == 4
+    assert fbody["counts"]["ReqAppliesToApi"] == 2
+    assert fbody["counts"]["DocumentChunks"] == 2
+
+    # Main sync with merged_branch reports merged_branch_pruned
+    main_resp = client.post(
+        "/v1/specs/sync",
+        headers=auth,
+        json={
+            "repo": "org/world-sim",
+            "branch": "main",
+            "commit_sha": "def1111",
+            "merged_branch": "feat/sim-v2",
+            "files": [
+                {
+                    "path": "specs/features/SPEC-20261207-SIM.md",
+                    "content": "# Sim\n## Body\nMain branch.\n",
+                }
+            ],
+        },
+    )
+    assert main_resp.status_code == 200
+    assert main_resp.json()["merged_branch_pruned"]["branch"] == "feat/sim-v2"
+
+    # DELETE /v1/specs/branch succeeds for feature branches and blocks protected default branches
+    del_ok = client.delete("/v1/specs/branch?repo=org/world-sim&branch=feat/sim-v2", headers=auth)
+    assert del_ok.status_code == 200
+    assert del_ok.json()["branch"] == "feat/sim-v2"
+
+    del_main = client.delete("/v1/specs/branch?repo=org/world-sim&branch=main", headers=auth)
+    assert del_main.status_code == 400

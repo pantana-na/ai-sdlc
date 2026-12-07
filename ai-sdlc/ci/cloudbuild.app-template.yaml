@@ -20,6 +20,8 @@ substitutions:
   _HITL_GATE_URL: "https://ai-sdlc-hitl-gate.run.app"
   _HITL_PROPOSAL_ID: ""        # Required on prod (GATE_3_PROD_DEPLOY); optional on nonprod
   _REPO_SLUG: "org/customer-app-service"
+  _MERGED_BRANCH: ""           # Optional feature branch name to prune post-merge on main
+  _INCLUDE_DOCS: "true"        # Also index docs/*architecture*.md and docs/codemender-*.md
   _SERVICE_NAME: "customer-app-service"
   _ENABLE_CODEMENDER: "false"  # Set true once target GCP project is allowlisted for codemender-preview
 
@@ -119,31 +121,44 @@ steps:
           exit 0
         fi
         MW_TOKEN="$$(gcloud auth print-identity-token --audiences="${_MIDDLEWARE_URL}" 2>/dev/null || gcloud auth print-identity-token)"
-        python3 - "${_REPO_SLUG}" "${SHORT_SHA:-manual}" "${BRANCH_NAME:-main}" "${_MIDDLEWARE_URL}" "$${MW_TOKEN}" <<'PY'
+        python3 - "${_REPO_SLUG}" "${SHORT_SHA:-manual}" "${BRANCH_NAME:-main}" "${_MERGED_BRANCH}" "${_INCLUDE_DOCS}" "${_MIDDLEWARE_URL}" "$${MW_TOKEN}" <<'PY'
         import json, pathlib, sys, urllib.error, urllib.request
 
-        repo, commit_sha, branch, mw_url, token = sys.argv[1:6]
+        repo, commit_sha, branch, merged_branch, include_docs_raw, mw_url, token = sys.argv[1:8]
+        include_docs = include_docs_raw.lower() == "true"
         mw_url = mw_url.rstrip("/")
         specs_dir = pathlib.Path("specs")
+        docs_dir = pathlib.Path("docs")
         files = []
-        for md in sorted(specs_dir.rglob("*.md")):
-            rel = md.relative_to(specs_dir).as_posix()
-            parts = rel.split("/")
-            if md.name.lower() == "readme.md" or "templates" in [p.lower() for p in parts[:-1]]:
-                continue
-            if len(parts) >= 2 and parts[0].lower() in {"discovery", "baseline", "features", "plan"}:
-                files.append({"path": f"specs/{rel}", "content": md.read_text(encoding="utf-8")})
-            elif md.name.upper().startswith("SPEC-"):
-                files.append({"path": f"specs/{rel}", "content": md.read_text(encoding="utf-8")})
+        if specs_dir.is_dir():
+            for md in sorted(specs_dir.rglob("*.md")):
+                rel = md.relative_to(specs_dir).as_posix()
+                parts = rel.split("/")
+                if md.name.lower() == "readme.md" or "templates" in [p.lower() for p in parts[:-1]]:
+                    continue
+                if len(parts) >= 2 and parts[0].lower() in {"discovery", "baseline", "features", "plan"}:
+                    files.append({"path": f"specs/{rel}", "content": md.read_text(encoding="utf-8")})
+                elif md.name.upper().startswith("SPEC-"):
+                    files.append({"path": f"specs/{rel}", "content": md.read_text(encoding="utf-8")})
+
+        if include_docs and docs_dir.is_dir():
+            for md in sorted(docs_dir.glob("*.md")):
+                lname = md.name.lower()
+                if lname == "readme.md":
+                    continue
+                if "architecture" in lname or lname.startswith("codemender-") or ("waf" in lname and "saif" in lname):
+                    files.append({"path": f"docs/{md.name}", "content": md.read_text(encoding="utf-8")})
 
         if not files:
-            print("[INFO] No spec documents found to sync.")
+            print("[INFO] No spec/doc documents found to sync.")
             raise SystemExit(0)
 
         payload = {
             "repo": repo,
             "commit_sha": commit_sha,
             "branch": branch,
+            "merged_branch": merged_branch,
+            "include_docs": include_docs,
             "lifecycle_status": "ACTIVE",
             "generate_embeddings": True,
             "files": files,

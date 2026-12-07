@@ -6,7 +6,8 @@ workload_type: Hybrid
 lifecycle_status: DRAFT
 owner_id: team-owner
 services: [svc-example-api]
-apis: [example-v1]
+apis: [example-v1]                # Strings or objects: [{id, service_id, method, path, version, is_public, latency_budget_ms, criticality}]
+calls_apis: []                    # Optional upstream calls: [{service_id, api_id, call_mode, criticality}] (powers analyze_blast_radius)
 requirements: [WAF-01, WAF-02, SAIF-PIJ, SAIF-RAC]
 ---
 

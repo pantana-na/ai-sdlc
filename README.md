@@ -204,9 +204,11 @@ git pull && ./scripts/wire-ide.sh --scope user --ide all --mcp-url "https://<YOU
 
 ## 6. Multi-Repo `specs/` 2-Speed Sync & Externalized HITL Phase Gates
 
-### A. Structured `specs/` Frontmatter & 2-Speed Sync (Zero Spanner IAM in App Repos)
-- **Git is the Single Source of Truth:** Running `validate_sdlc_gate.py --init` scaffolds slim `specs/{discovery,baseline,features,plan}/` folders (templates stay inside the `ai-sdlc` skill bundle, never duplicated into app repos). Every spec file starts with standardized YAML frontmatter (`spec_id`, `repo`, `spec_kind`, `workload_type`, `lifecycle_status`, `owner_id`, `services`, `apis`, `requirements`) so multi-repo keys namespace cleanly as `<repo>::<spec_id>`.
-- **Speed 1 — Post-Merge Authoritative Sync (`POST /v1/specs/sync`):** App CI ([`ai-sdlc/ci/cloudbuild.app-template.yaml`](./ai-sdlc/ci/cloudbuild.app-template.yaml)) or [`ai-sdlc/scripts/sync-specs.sh`](./ai-sdlc/scripts/sync-specs.sh) posts merged `specs/` to Unified MCP Middleware via OIDC (app repos need only `roles/run.invoker`, **zero Cloud Spanner IAM**). Middleware runs Model Armor/DLP screening, populates `Specs`, `SpecDefinesService`, `ChunkEntityMentions`, content-hash-cached 768-dim `gemini-embedding-001` embeddings, and atomically prunes orphaned chunks.
+### A. Structured `specs/` Frontmatter, Multi-Branch Isolation & 2-Speed Sync (Zero Spanner IAM in App Repos)
+- **Git is the Single Source of Truth:** For empty greenfield repos, initialize the repository on GitHub/GitLab with a `README.md` first so `main` exists as the protected default branch from day 0 before cutting `feat/*` PR branches. Running `validate_sdlc_gate.py --init` scaffolds slim `specs/{discovery,baseline,features,plan}/` folders (templates stay inside the `ai-sdlc` skill bundle, never duplicated into app repos). Every spec file starts with standardized YAML frontmatter (`spec_id`, `repo`, `spec_kind`, `workload_type`, `lifecycle_status`, `owner_id`, `services`, `apis` [strings or rich objects], optional `calls_apis`, `requirements`).
+- **Speed 1 — Post-Merge Authoritative Sync (`POST /v1/specs/sync` + `DELETE /v1/specs/branch`):** App CI ([`ai-sdlc/ci/cloudbuild.app-template.yaml`](./ai-sdlc/ci/cloudbuild.app-template.yaml)) or [`ai-sdlc/scripts/sync-specs.sh`](./ai-sdlc/scripts/sync-specs.sh) (auto-detecting current Git branch & commit SHA, with optional `--include-docs` & `--merged-branch`) posts merged `specs/` to Unified MCP Middleware via OIDC (`roles/run.invoker` only, **zero Cloud Spanner IAM**).
+  - **Auto-Registered Graph Nodes & Edges:** Populates `Owners`, `Services`, `Apis` (insert-or-merge preserving curated `org_catalog` rows), `SpecDefinesService`, `ServiceCallsApi` (lighting up ISO GQL `analyze_blast_radius` across repos), `ReqAppliesToService`, `ReqAppliesToApi`, `ChunkEntityMentions`, and content-hash-cached 768-dim `gemini-embedding-001` embeddings.
+  - **Multi-Branch Isolation & Cleanup:** `main`/`master`/`prod` use canonical `<repo>::<spec_id>` keys (`ACTIVE`, auto-promoted from `DRAFT` once `GATE_2_OPERATION` is `APPROVED`); feature branches isolate as `<repo>@<branch>::<spec_id>` (`PROPOSED`) with branch-scoped orphan pruning and automatic cleanup via `merged_branch` or `DELETE /v1/specs/branch`. MCP Toolbox `search_spec_chunks` defaults to `main`/`master`/`prod` (excluding unmerged feature branches unless explicitly requested).
 - **Speed 2 — Pre-Merge Draft Sync (`propose_adr_or_spec_sync`):** During Phase 2, IDE agents write `PROPOSED` ADRs/Specs + `HITL_PROPOSAL` audit records without mutating `ACTIVE` graph nodes.
 
 ### B. Externalized HITL Inter-Phase Gates & Anti-Self-Approval (`SAIF RAC`)
@@ -224,7 +226,7 @@ git pull && ./scripts/wire-ide.sh --scope user --ide all --mcp-url "https://<YOU
 ```bash
 cd ai-sdlc
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/pytest -v                                                                  # 63 Unit + Hypothesis PBT tests
+.venv/bin/pytest -v                                                                  # 66 Unit + Hypothesis PBT tests
 .venv/bin/ruff check scripts/ spanner/ services/ agents/ sandboxes/ distribution/ evals/ tests/  # Lint + Bandit S-rules
 ./scripts/verify_zero_residual.sh --env nonprod --dry-run                            # Zero-residual teardown audit
 ```

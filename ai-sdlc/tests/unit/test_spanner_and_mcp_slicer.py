@@ -254,3 +254,149 @@ def test_pbt_multi_repo_namespace_isolation_never_collides() -> None:
         )
 
     _prop()
+
+
+def test_multi_branch_ddl_apis_edges_docs_and_toolbox_branch_filter() -> None:
+    from spanner.sync.spanner_sync import (
+        build_spec_bundle,
+        compute_orphan_chunk_ids,
+        prune_merged_branch_in_spanner,
+    )
+
+    # 1. Verify additive migration DDL 05 and Cloud Build wiring
+    ddl_05 = (TOOLKIT_ROOT / "spanner" / "ddl" / "05_multi_branch_git_tracking.sql").read_text(encoding="utf-8")
+    assert "ALTER TABLE Specs ADD COLUMN IF NOT EXISTS repo" in ddl_05
+    assert "ALTER TABLE Specs ADD COLUMN IF NOT EXISTS branch" in ddl_05
+    assert "ALTER TABLE Specs ADD COLUMN IF NOT EXISTS commit_sha" in ddl_05
+    assert "ALTER TABLE DocumentChunks ADD COLUMN IF NOT EXISTS branch" in ddl_05
+    assert "CREATE INDEX IF NOT EXISTS SpecsByRepoBranch" in ddl_05
+    assert "CREATE INDEX IF NOT EXISTS ChunksByRepoBranch" in ddl_05
+    cb_toolkit = (TOOLKIT_ROOT / "ci" / "cloudbuild.toolkit.yaml").read_text(encoding="utf-8")
+    assert "05_multi_branch_git_tracking.sql" in cb_toolkit
+
+    # 2. Verify MCP Toolbox search_spec_chunks defaults to authoritative branches (main/master/prod/NULL)
+    tools_doc = yaml.safe_load((TOOLKIT_ROOT / "services" / "mcp_toolbox" / "tools.yaml").read_text(encoding="utf-8"))
+    search_tool = tools_doc["tools"]["search_spec_chunks"]
+    assert search_tool["readOnly"] is True
+    assert "branch IN ('main', 'master', 'prod') OR branch IS NULL" in search_tool["statement"]
+    assert "search_spec_chunks" in tools_doc["toolsets"]["impact-analyst"]
+    assert "search_spec_chunks" in tools_doc["toolsets"]["sdd-curator"]
+
+    # 3. Rich + string `apis:`, `calls_apis:`, `requirements:`, and optional `docs/` ingestion
+    files = [
+        {
+            "path": "specs/features/SPEC-20261207-WORLD-SIM.md",
+            "content": (
+                "---\n"
+                "spec_id: SPEC-20261207-WORLD-SIM\n"
+                "repo: org/world-sim\n"
+                "spec_kind: FEATURE\n"
+                "workload_type: Hybrid\n"
+                "lifecycle_status: ACTIVE\n"
+                "owner_id: team-sim\n"
+                "services: [svc-world-sim, svc-sim-ui]\n"
+                "apis:\n"
+                "  - world-sim-rest-v1\n"
+                "  - id: world-sim-stream-v1\n"
+                "    service_id: svc-world-sim\n"
+                "    method: GET\n"
+                "    path: /api/v1/stream\n"
+                "    version: v1\n"
+                "    is_public: false\n"
+                "    latency_budget_ms: 250\n"
+                "    criticality: HIGH\n"
+                "calls_apis:\n"
+                "  - service_id: svc-sim-ui\n"
+                "    api_id: world-sim-rest-v1\n"
+                "    call_mode: SYNC_HTTP\n"
+                "    criticality: HIGH\n"
+                "requirements: [WAF-01, SAIF-RAC]\n"
+                "---\n# World Sim\n## Design\nCore simulation API.\n"
+            ),
+        },
+        {"path": "docs/world-sim-architecture.md", "content": "# Architecture\n## Topology\nCloud Run + Spanner.\n"},
+        {"path": "docs/codemender-01-scan.md", "content": "# CodeMender\n## Summary\nZero High/Critical.\n"},
+    ]
+
+    main_bundle = build_spec_bundle(files, default_repo="org/world-sim", branch="main", commit_sha="a1b2c3d", include_docs=True)
+    assert len(main_bundle.specs) == 1
+    assert main_bundle.specs[0]["spec_id"] == "org/world-sim::SPEC-20261207-WORLD-SIM"
+    assert main_bundle.specs[0]["branch"] == "main"
+    assert main_bundle.specs[0]["commit_sha"] == "a1b2c3d"
+    assert main_bundle.specs[0]["lifecycle_status"] == "ACTIVE"
+
+    apis_by_id = {a["api_id"]: a for a in main_bundle.apis}
+    assert set(apis_by_id.keys()) == {"world-sim-rest-v1", "world-sim-stream-v1"}
+    assert apis_by_id["world-sim-rest-v1"]["http_method"] == "POST"
+    assert apis_by_id["world-sim-rest-v1"]["http_path"] == "/api/world-sim-rest-v1"
+    assert apis_by_id["world-sim-stream-v1"]["http_method"] == "GET"
+    assert apis_by_id["world-sim-stream-v1"]["latency_budget_ms"] == 250
+    assert apis_by_id["world-sim-stream-v1"]["criticality"] == "HIGH"
+
+    assert {"service_id": "svc-sim-ui", "api_id": "world-sim-rest-v1", "call_mode": "SYNC_HTTP", "criticality": "HIGH"} in main_bundle.service_calls_api
+    assert {"req_id": "WAF-01", "service_id": "svc-world-sim"} in main_bundle.req_applies_to_service
+    assert {"req_id": "SAIF-RAC", "api_id": "world-sim-rest-v1"} in main_bundle.req_applies_to_api
+
+    doc_kinds = {c["doc_kind"] for c in main_bundle.chunks}
+    assert {"FEATURE", "ARCHITECTURE", "SAST_AUDIT"}.issubset(doc_kinds)
+
+    # 4. Feature branch `feat/x` isolates keys as `<repo>@feat/x::*`, forces PROPOSED, never prunes `main`
+    feat_bundle = build_spec_bundle(files[:1], default_repo="org/world-sim", branch="feat/x", commit_sha="deadbeef")
+    assert feat_bundle.specs[0]["spec_id"] == "org/world-sim@feat/x::SPEC-20261207-WORLD-SIM"
+    assert feat_bundle.specs[0]["lifecycle_status"] == "PROPOSED"
+    assert feat_bundle.specs[0]["branch"] == "feat/x"
+    assert feat_bundle.chunks[0]["source_path"].startswith("org/world-sim@feat/x::")
+
+    main_src = main_bundle.chunks[0]["source_path"]
+    feat_src = feat_bundle.chunks[0]["source_path"]
+    assert main_src != feat_src
+    orphans_when_pruning_feat = compute_orphan_chunk_ids(
+        existing_chunks_by_source={
+            main_src: {"chk-main-keep"},
+            feat_src: {"chk-feat-old", "chk-feat-new"},
+        },
+        current_chunks_by_source={feat_src: {"chk-feat-new"}},
+    )
+    assert orphans_when_pruning_feat == ["chk-feat-old"]
+    assert "chk-main-keep" not in orphans_when_pruning_feat
+
+    # Protected default branch cannot be pruned
+    with pytest.raises(ValueError, match="protected default branch"):
+        prune_merged_branch_in_spanner(repo="org/world-sim", branch="main", project="p", instance_id="i", database_id="d")
+
+
+def test_pbt_multi_branch_keys_never_collide_and_orphan_pruning_preserves_other_branches() -> None:
+    from hypothesis import given
+    from hypothesis import strategies as st
+
+    from spanner.sync.spanner_sync import (
+        compute_orphan_chunk_ids,
+        namespace_source_path,
+        namespace_spec_id,
+    )
+
+    repo_st = st.from_regex(r"[a-z]{2,8}/[a-z]{2,10}", fullmatch=True)
+    feat_branch_st = st.from_regex(r"(feat|fix|chore)/[a-z0-9\-]{2,12}", fullmatch=True)
+    spec_st = st.from_regex(r"SPEC-[A-Z0-9]{4,12}", fullmatch=True)
+
+    @given(repo=repo_st, branch=feat_branch_st, spec_id=spec_st)
+    def _prop(repo: str, branch: str, spec_id: str) -> None:
+        main_id = namespace_spec_id(spec_id, repo=repo, branch="main")
+        feat_id = namespace_spec_id(spec_id, repo=repo, branch=branch)
+        assert main_id != feat_id
+
+        main_path = namespace_source_path(f"specs/features/{spec_id}.md", repo=repo, branch="main")
+        feat_path = namespace_source_path(f"specs/features/{spec_id}.md", repo=repo, branch=branch)
+        assert main_path != feat_path
+
+        orphans = compute_orphan_chunk_ids(
+            existing_chunks_by_source={
+                main_path: {"chk-main-1", "chk-main-2"},
+                feat_path: {"chk-feat-stale", "chk-feat-live"},
+            },
+            current_chunks_by_source={feat_path: {"chk-feat-live"}},
+        )
+        assert orphans == ["chk-feat-stale"]
+        assert "chk-main-1" not in orphans and "chk-main-2" not in orphans
+
+    _prop()

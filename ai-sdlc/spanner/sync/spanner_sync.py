@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -40,9 +41,10 @@ BASELINE_REQUIREMENTS: list[dict[str, str]] = [
     {"req_id": "GOV-R13", "framework": "AI-SDLC", "policy_source": "BASELINE", "severity": "CRITICAL", "title": "Rule 13: Mandatory 4-Step RCA & Zero Fake Fallbacks", "description": "On any failing unit test, PBT, or live eval, stop and run 4-Step RCA with stakeholder ask_question; zero mockup fallbacks or regex intent routing."},
 ]
 
+DEFAULT_BRANCHES = frozenset({"main", "master", "prod"})
 VALID_SPEC_KINDS = frozenset({"DISCOVERY", "BASELINE", "FEATURE", "PROGRESS"})
 VALID_WORKLOAD_TYPES = frozenset({"Regular App", "AI Agent", "Hybrid"})
-VALID_LIFECYCLE_STATUSES = frozenset({"DRAFT", "PROPOSED", "ACTIVE", "IMPLEMENTED", "SUPERSEDED"})
+VALID_LIFECYCLE_STATUSES = frozenset({"DRAFT", "PROPOSED", "APPROVED", "ACTIVE", "IMPLEMENTED", "SUPERSEDED"})
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|\Z)", re.DOTALL)
 _INLINE_REQ_RE = re.compile(
@@ -62,6 +64,9 @@ class SyncPayload:
     chunks: list[dict[str, Any]]
     spec_defines_service: list[dict[str, Any]] = field(default_factory=list)
     chunk_entity_mentions: list[dict[str, Any]] = field(default_factory=list)
+    service_calls_api: list[dict[str, Any]] = field(default_factory=list)
+    req_applies_to_service: list[dict[str, Any]] = field(default_factory=list)
+    req_applies_to_api: list[dict[str, Any]] = field(default_factory=list)
 
     def content_digest(self) -> str:
         raw = json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -70,6 +75,17 @@ class SyncPayload:
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def is_default_branch(branch: str) -> bool:
+    """Return True for authoritative default branches (`main`, `master`, `prod`, or unset)."""
+    clean = (branch or "").strip().lower()
+    return not clean or clean in DEFAULT_BRANCHES
+
+
+def normalize_branch(branch: str) -> str:
+    clean = (branch or "").strip()
+    return clean if clean else "main"
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
@@ -94,25 +110,149 @@ def _normalize_string_list(value: Any) -> list[str]:
     if isinstance(value, str):
         items = [part.strip() for part in value.split(",")]
     elif isinstance(value, (list, tuple, set)):
-        items = [str(part).strip() for part in value]
+        items = [str(part).strip() for part in value if not isinstance(part, dict)]
     else:
         return []
     return sorted({item for item in items if item and item.lower() not in {"none", "n/a", "null"}})
 
 
-def classify_spec_path(path_str: str) -> tuple[str, str] | None:
-    """Classify a `specs/` markdown path into `(spec_kind, doc_kind)`, or `None` if skipped."""
-    norm = path_str.replace("\\", "/").lstrip("./")
-    if norm.startswith("specs/"):
-        rel = norm[len("specs/") :]
-    else:
-        rel = norm
+def _normalize_api_entries(
+    raw_apis: Any,
+    *,
+    default_service_id: str,
+    repo: str,
+    spec_id: str,
+    lifecycle_status: str,
+) -> list[dict[str, Any]]:
+    """Parse `apis:` frontmatter supporting both simple strings and rich object dicts."""
+    if raw_apis is None:
+        return []
+    entries = (
+        [raw_apis]
+        if isinstance(raw_apis, (str, dict))
+        else list(raw_apis)
+        if isinstance(raw_apis, (list, tuple))
+        else []
+    )
+    parsed: dict[str, dict[str, Any]] = {}
+    for item in entries:
+        if isinstance(item, str):
+            aid = item.strip()[:64]
+            if not aid or aid.lower() in {"none", "n/a", "null"}:
+                continue
+            parsed[aid] = {
+                "api_id": aid,
+                "service_id": default_service_id[:64],
+                "http_method": "POST",
+                "http_path": f"/api/{aid}",
+                "api_version": "v1",
+                "lifecycle_status": lifecycle_status,
+                "criticality": "MEDIUM",
+                "is_public": False,
+                "latency_budget_ms": 500,
+                "description": f"Spec-discovered API ({aid}) declared in {spec_id}.",
+                "metadata": {"repo": repo, "spec_id": spec_id, "source": "spec-discovered"},
+            }
+        elif isinstance(item, dict):
+            aid = str(item.get("id") or item.get("api_id") or "").strip()[:64]
+            if not aid:
+                continue
+            svc_id = str(item.get("service_id") or default_service_id).strip()[:64]
+            method = str(item.get("method") or item.get("http_method") or "POST").strip().upper()[:16]
+            path = str(item.get("path") or item.get("http_path") or f"/api/{aid}").strip()[:512]
+            version = str(item.get("version") or item.get("api_version") or "v1").strip()[:32]
+            crit = str(item.get("criticality") or "MEDIUM").strip().upper()[:32]
+            is_pub = bool(item.get("is_public", False))
+            latency = int(item.get("latency_budget_ms", 500))
+            desc = str(item.get("description") or f"Spec-discovered API ({aid}) declared in {spec_id}.").strip()
+            meta = dict(item.get("metadata") or {})
+            meta.setdefault("repo", repo)
+            meta.setdefault("spec_id", spec_id)
+            meta.setdefault("source", "spec-discovered")
+            parsed[aid] = {
+                "api_id": aid,
+                "service_id": svc_id,
+                "http_method": method,
+                "http_path": path,
+                "api_version": version,
+                "lifecycle_status": str(item.get("lifecycle_status") or lifecycle_status).strip().upper()[:32],
+                "criticality": crit,
+                "is_public": is_pub,
+                "latency_budget_ms": latency,
+                "description": desc,
+                "metadata": meta,
+            }
+    return [parsed[k] for k in sorted(parsed.keys())]
 
+
+def _normalize_calls_apis(
+    raw_calls: Any,
+    *,
+    default_service_id: str,
+) -> list[dict[str, Any]]:
+    """Parse `calls_apis:` frontmatter into `ServiceCallsApi` edge dicts."""
+    if raw_calls is None:
+        return []
+    entries = (
+        [raw_calls]
+        if isinstance(raw_calls, (str, dict))
+        else list(raw_calls)
+        if isinstance(raw_calls, (list, tuple))
+        else []
+    )
+    edges: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in entries:
+        if isinstance(item, str):
+            aid = item.strip()[:64]
+            if not aid or not default_service_id:
+                continue
+            key = (default_service_id[:64], aid)
+            edges[key] = {
+                "service_id": key[0],
+                "api_id": key[1],
+                "call_mode": "SYNC_HTTP",
+                "criticality": "MEDIUM",
+            }
+        elif isinstance(item, dict):
+            svc_id = str(item.get("service_id") or default_service_id).strip()[:64]
+            aid = str(item.get("api_id") or item.get("id") or "").strip()[:64]
+            if not svc_id or not aid:
+                continue
+            key = (svc_id, aid)
+            edges[key] = {
+                "service_id": svc_id,
+                "api_id": aid,
+                "call_mode": str(item.get("call_mode") or "SYNC_HTTP").strip().upper()[:32],
+                "criticality": str(item.get("criticality") or "MEDIUM").strip().upper()[:32],
+            }
+    return [edges[k] for k in sorted(edges.keys())]
+
+
+def classify_spec_path(path_str: str, *, include_docs: bool = False) -> tuple[str, str] | None:
+    """Classify a `specs/` (or optional `docs/`) markdown path into `(spec_kind, doc_kind)`."""
+    norm = path_str.replace("\\", "/").lstrip("./")
+    parts_full = [p for p in norm.split("/") if p]
+    if not parts_full:
+        return None
+    filename = parts_full[-1]
+    if not filename.lower().endswith(".md") or filename.lower() == "readme.md":
+        return None
+
+    if parts_full[0].lower() == "docs":
+        if not include_docs:
+            return None
+        lname = filename.lower()
+        if "architecture" in lname:
+            return ("DOCS_ONLY", "ARCHITECTURE")
+        if lname.startswith("codemender-"):
+            return ("DOCS_ONLY", "SAST_AUDIT")
+        if "waf" in lname and "saif" in lname:
+            return ("DOCS_ONLY", "WAF_SAIF_REVIEW")
+        return None
+
+    rel = norm[len("specs/") :] if norm.startswith("specs/") else norm
     parts = [p for p in rel.split("/") if p]
     if not parts:
-        return None
-    filename = parts[-1]
-    if not filename.lower().endswith(".md") or filename.lower() == "readme.md":
         return None
     if "templates" in {p.lower() for p in parts[:-1]}:
         return None
@@ -127,7 +267,6 @@ def classify_spec_path(path_str: str) -> tuple[str, str] | None:
     if top_dir == "plan":
         return ("PROGRESS", "PROGRESS")
 
-    # Backward compatibility for legacy root-level SPEC-*.md files
     if filename.upper().startswith("SPEC-"):
         return ("FEATURE", "FEATURE")
     if filename.upper().startswith("DISCOVERY-"):
@@ -144,24 +283,32 @@ def _bounded_key(raw: str, max_len: int = 128) -> str:
     return f"{raw[: max_len - 13]}-{suffix}"
 
 
-def namespace_spec_id(raw_spec_id: str, repo: str = "") -> str:
-    """Namespace spec_id as `<repo>::<spec_id>` when `repo` is provided (multi-repo safe)."""
+def _repo_branch_prefix(repo: str, branch: str = "main") -> str:
+    clean_repo = repo.strip().strip("/")
+    clean_branch = normalize_branch(branch)
+    if is_default_branch(clean_branch):
+        return clean_repo
+    return f"{clean_repo}@{clean_branch}" if clean_repo else f"@{clean_branch}"
+
+
+def namespace_spec_id(raw_spec_id: str, repo: str = "", branch: str = "main") -> str:
+    """Namespace spec_id as `<repo>::<spec_id>` on default branches or `<repo>@<branch>::<spec_id>` on feature branches."""
     clean_id = raw_spec_id.strip()
-    clean_repo = repo.strip().strip("/")
-    if not clean_repo or clean_id.startswith(f"{clean_repo}::"):
+    prefix = _repo_branch_prefix(repo, branch)
+    if not prefix or clean_id.startswith(f"{prefix}::"):
         return _bounded_key(clean_id, 128)
-    return _bounded_key(f"{clean_repo}::{clean_id}", 128)
+    return _bounded_key(f"{prefix}::{clean_id}", 128)
 
 
-def namespace_source_path(rel_specs_path: str, repo: str = "") -> str:
-    """Namespace source_path as `<repo>::specs/<rel>` when `repo` is provided."""
-    norm = rel_specs_path.replace("\\", "/").lstrip("./")
-    if not norm.startswith("specs/"):
+def namespace_source_path(rel_path: str, repo: str = "", branch: str = "main") -> str:
+    """Namespace source_path as `<repo>::<path>` on default branches or `<repo>@<branch>::<path>` on feature branches."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if not (norm.startswith("specs/") or norm.startswith("docs/")):
         norm = f"specs/{norm}"
-    clean_repo = repo.strip().strip("/")
-    if not clean_repo:
+    prefix = _repo_branch_prefix(repo, branch)
+    if not prefix:
         return norm[:512]
-    return f"{clean_repo}::{norm}"[:512]
+    return f"{prefix}::{norm}"[:512]
 
 
 def _extract_first_h1(body: str, fallback: str) -> str:
@@ -172,11 +319,20 @@ def _extract_first_h1(body: str, fallback: str) -> str:
     return fallback[:512]
 
 
-def chunk_markdown(source_path: str, doc_kind: str, text: str) -> list[dict[str, Any]]:
+def chunk_markdown(
+    source_path: str,
+    doc_kind: str,
+    text: str,
+    *,
+    repo: str = "",
+    branch: str = "main",
+    commit_sha: str = "",
+) -> list[dict[str, Any]]:
     """Deterministically chunk Markdown documents by H1/H2/H3 sections."""
     chunks: list[dict[str, Any]] = []
     heading = "Document Overview"
     buffer: list[str] = []
+    norm_branch = normalize_branch(branch)
 
     def flush(idx: int) -> None:
         body = "\n".join(buffer).strip()
@@ -191,6 +347,9 @@ def chunk_markdown(source_path: str, doc_kind: str, text: str) -> list[dict[str,
                 "section_heading": heading[:512],
                 "chunk_text": body,
                 "content_sha256": sha256_text(body),
+                "repo": repo.strip().strip("/")[:256] or None,
+                "branch": norm_branch[:128],
+                "commit_sha": (commit_sha or "").strip()[:64] or None,
             }
         )
 
@@ -209,7 +368,7 @@ def chunk_markdown(source_path: str, doc_kind: str, text: str) -> list[dict[str,
 
 def extract_chunk_entity_mentions(
     chunk: dict[str, Any],
-    namespaced_spec_id: str,
+    namespaced_spec_id: str | None,
     frontmatter_services: list[str],
     frontmatter_apis: list[str],
     frontmatter_requirements: list[str],
@@ -226,10 +385,9 @@ def extract_chunk_entity_mentions(
         if confidence > best.get(key, 0.0):
             best[key] = confidence
 
-    # Always link chunk to its owning Spec node
-    record("SPEC", namespaced_spec_id, 1.0)
+    if namespaced_spec_id:
+        record("SPEC", namespaced_spec_id, 1.0)
 
-    # Frontmatter-declared entities apply with confidence 1.0 across the spec's chunks
     for svc in frontmatter_services:
         record("SERVICE", svc, 1.0)
     for api in frontmatter_apis:
@@ -237,7 +395,6 @@ def extract_chunk_entity_mentions(
     for req in frontmatter_requirements:
         record("REQ", req, 1.0)
 
-    # Inline citations inside heading + body text
     haystack = f"{chunk.get('section_heading', '')}\n{chunk.get('chunk_text', '')}"
     for m in _INLINE_REQ_RE.finditer(haystack):
         record("REQ", m.group(1), 0.95)
@@ -257,39 +414,93 @@ def extract_chunk_entity_mentions(
     ]
 
 
-def build_spec_documents_payload(
-    files: list[dict[str, str]],
-    default_repo: str = "",
-    default_lifecycle_status: str = "ACTIVE",
-) -> tuple[
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-]:
-    """Parse structured Markdown files from `specs/{discovery,baseline,features,plan}/`.
+@dataclass(frozen=True)
+class ParsedSpecsBundle:
+    specs: list[dict[str, Any]]
+    chunks: list[dict[str, Any]]
+    spec_defines_service: list[dict[str, Any]]
+    chunk_entity_mentions: list[dict[str, Any]]
+    apis: list[dict[str, Any]]
+    service_calls_api: list[dict[str, Any]]
+    req_applies_to_service: list[dict[str, Any]]
+    req_applies_to_api: list[dict[str, Any]]
 
-    Returns `(specs, chunks, spec_defines_service, chunk_entity_mentions)`.
-    """
+
+def build_spec_bundle(
+    files: list[dict[str, str]],
+    *,
+    default_repo: str = "",
+    branch: str = "main",
+    commit_sha: str = "",
+    default_lifecycle_status: str = "ACTIVE",
+    include_docs: bool = False,
+) -> ParsedSpecsBundle:
+    """Parse `specs/` (and optional `docs/`) files into a multi-branch `SdlcGraph` bundle."""
     specs_by_id: dict[str, dict[str, Any]] = {}
     chunks_by_id: dict[str, dict[str, Any]] = {}
+    apis_by_id: dict[str, dict[str, Any]] = {}
     spec_svc_edges: set[tuple[str, str]] = set()
+    calls_api_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    req_svc_edges: set[tuple[str, str]] = set()
+    req_api_edges: set[tuple[str, str]] = set()
     mentions_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    norm_branch = normalize_branch(branch)
+    feature_branch = not is_default_branch(norm_branch)
+    clean_sha = (commit_sha or "").strip()[:64]
 
     for item in sorted(files, key=lambda f: f.get("path", "")):
         raw_path = str(item.get("path", "")).strip()
         content = str(item.get("content", ""))
-        classified = classify_spec_path(raw_path)
+        classified = classify_spec_path(raw_path, include_docs=include_docs)
         if classified is None:
             continue
         inferred_kind, inferred_doc_kind = classified
         fm, body = parse_frontmatter(content)
 
-        repo = str(fm.get("repo") or default_repo or "").strip()
+        repo = str(fm.get("repo") or default_repo or "").strip().strip("/")
         stem = Path(raw_path).stem
+        source_path = namespace_source_path(raw_path, repo=repo, branch=norm_branch)
+
+        fm_services = _normalize_string_list(fm.get("services"))
+        fm_reqs = _normalize_string_list(fm.get("requirements"))
+
+        if inferred_kind == "DOCS_ONLY":
+            doc_chunks = chunk_markdown(
+                source_path,
+                inferred_doc_kind,
+                body if body.strip() else content,
+                repo=repo,
+                branch=norm_branch,
+                commit_sha=clean_sha,
+            )
+            fm_api_ids = [
+                a["api_id"]
+                for a in _normalize_api_entries(
+                    fm.get("apis"),
+                    default_service_id=fm_services[0] if fm_services else "svc-spec-default",
+                    repo=repo,
+                    spec_id=stem,
+                    lifecycle_status="PROPOSED" if feature_branch else "ACTIVE",
+                )
+            ]
+            for ch in doc_chunks:
+                chunks_by_id[ch["chunk_id"]] = ch
+                for mention in extract_chunk_entity_mentions(
+                    chunk=ch,
+                    namespaced_spec_id=None,
+                    frontmatter_services=fm_services,
+                    frontmatter_apis=fm_api_ids,
+                    frontmatter_requirements=fm_reqs,
+                ):
+                    mkey = (mention["chunk_id"], mention["entity_type"], mention["entity_id"])
+                    prev = mentions_by_key.get(mkey)
+                    if prev is None or mention["confidence"] > prev["confidence"]:
+                        mentions_by_key[mkey] = mention
+            continue
+
         raw_spec_id = str(fm.get("spec_id") or stem).strip()
-        spec_id = namespace_spec_id(raw_spec_id, repo=repo)
-        source_path = namespace_source_path(raw_path, repo=repo)
+        spec_id = namespace_spec_id(raw_spec_id, repo=repo, branch=norm_branch)
 
         raw_kind = str(fm.get("spec_kind") or inferred_kind).strip().upper()
         spec_kind = raw_kind if raw_kind in VALID_SPEC_KINDS else inferred_kind
@@ -298,16 +509,28 @@ def build_spec_documents_payload(
         raw_wt = str(fm.get("workload_type") or "Hybrid").strip()
         workload_type = raw_wt if raw_wt in VALID_WORKLOAD_TYPES else "Hybrid"
 
-        raw_lc = str(fm.get("lifecycle_status") or default_lifecycle_status).strip().upper()
-        lifecycle_status = raw_lc if raw_lc in VALID_LIFECYCLE_STATUSES else default_lifecycle_status
+        if feature_branch:
+            lifecycle_status = "PROPOSED"
+        else:
+            raw_lc = str(fm.get("lifecycle_status") or default_lifecycle_status).strip().upper()
+            lifecycle_status = raw_lc if raw_lc in VALID_LIFECYCLE_STATUSES else default_lifecycle_status
 
         owner_id_raw = str(fm.get("owner_id") or "").strip()
         owner_id = owner_id_raw[:64] if owner_id_raw else None
         title = str(fm.get("title") or _extract_first_h1(body, raw_spec_id)).strip()[:512]
 
-        fm_services = _normalize_string_list(fm.get("services"))
-        fm_apis = _normalize_string_list(fm.get("apis"))
-        fm_reqs = _normalize_string_list(fm.get("requirements"))
+        default_svc = fm_services[0] if fm_services else (
+            f"svc-{repo.split('/')[-1]}"[:64] if repo else "svc-spec-default"
+        )
+        parsed_apis = _normalize_api_entries(
+            fm.get("apis"),
+            default_service_id=default_svc,
+            repo=repo,
+            spec_id=spec_id,
+            lifecycle_status=lifecycle_status,
+        )
+        api_ids = [a["api_id"] for a in parsed_apis]
+        parsed_calls = _normalize_calls_apis(fm.get("calls_apis"), default_service_id=default_svc)
 
         specs_by_id[spec_id] = {
             "spec_id": spec_id,
@@ -318,20 +541,39 @@ def build_spec_documents_payload(
             "source_path": source_path,
             "owner_id": owner_id,
             "content_sha256": sha256_text(content),
-            "repo": repo,
+            "repo": repo[:256] or None,
+            "branch": norm_branch[:128],
+            "commit_sha": clean_sha or None,
         }
 
         for svc_id in fm_services:
             spec_svc_edges.add((spec_id, svc_id[:64]))
+        for api_rec in parsed_apis:
+            apis_by_id[api_rec["api_id"]] = api_rec
+        for call_edge in parsed_calls:
+            calls_api_by_key[(call_edge["service_id"], call_edge["api_id"])] = call_edge
+        for req_id in fm_reqs:
+            clean_req = req_id[:64]
+            for svc_id in fm_services:
+                req_svc_edges.add((clean_req, svc_id[:64]))
+            for aid in api_ids:
+                req_api_edges.add((clean_req, aid[:64]))
 
-        doc_chunks = chunk_markdown(source_path, doc_kind, body if body.strip() else content)
+        doc_chunks = chunk_markdown(
+            source_path,
+            doc_kind,
+            body if body.strip() else content,
+            repo=repo,
+            branch=norm_branch,
+            commit_sha=clean_sha,
+        )
         for ch in doc_chunks:
             chunks_by_id[ch["chunk_id"]] = ch
             for mention in extract_chunk_entity_mentions(
                 chunk=ch,
                 namespaced_spec_id=spec_id,
                 frontmatter_services=fm_services,
-                frontmatter_apis=fm_apis,
+                frontmatter_apis=api_ids,
                 frontmatter_requirements=fm_reqs,
             ):
                 mkey = (mention["chunk_id"], mention["entity_type"], mention["entity_id"])
@@ -339,12 +581,41 @@ def build_spec_documents_payload(
                 if prev is None or mention["confidence"] > prev["confidence"]:
                     mentions_by_key[mkey] = mention
 
-    return (
-        sorted(specs_by_id.values(), key=lambda x: x["spec_id"]),
-        sorted(chunks_by_id.values(), key=lambda x: x["chunk_id"]),
-        [{"spec_id": sid, "service_id": svcid} for sid, svcid in sorted(spec_svc_edges)],
-        [mentions_by_key[k] for k in sorted(mentions_by_key.keys())],
+    return ParsedSpecsBundle(
+        specs=sorted(specs_by_id.values(), key=lambda x: x["spec_id"]),
+        chunks=sorted(chunks_by_id.values(), key=lambda x: x["chunk_id"]),
+        spec_defines_service=[{"spec_id": sid, "service_id": svcid} for sid, svcid in sorted(spec_svc_edges)],
+        chunk_entity_mentions=[mentions_by_key[k] for k in sorted(mentions_by_key.keys())],
+        apis=sorted(apis_by_id.values(), key=lambda x: x["api_id"]),
+        service_calls_api=[calls_api_by_key[k] for k in sorted(calls_api_by_key.keys())],
+        req_applies_to_service=[{"req_id": r, "service_id": s} for r, s in sorted(req_svc_edges)],
+        req_applies_to_api=[{"req_id": r, "api_id": a} for r, a in sorted(req_api_edges)],
     )
+
+
+def build_spec_documents_payload(
+    files: list[dict[str, str]],
+    default_repo: str = "",
+    default_lifecycle_status: str = "ACTIVE",
+    branch: str = "main",
+    commit_sha: str = "",
+    include_docs: bool = False,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """Backward-compatible wrapper returning `(specs, chunks, spec_defines_service, chunk_entity_mentions)`."""
+    bundle = build_spec_bundle(
+        files,
+        default_repo=default_repo,
+        branch=branch,
+        commit_sha=commit_sha,
+        default_lifecycle_status=default_lifecycle_status,
+        include_docs=include_docs,
+    )
+    return bundle.specs, bundle.chunks, bundle.spec_defines_service, bundle.chunk_entity_mentions
 
 
 def select_chunks_needing_embeddings(
@@ -431,6 +702,9 @@ def build_sync_payload(
     seed_demo: bool = False,
     effective_seed_path: Path | None = None,
     repo: str = "",
+    branch: str = "main",
+    commit_sha: str = "",
+    include_docs: bool = False,
 ) -> SyncPayload:
     """Build deterministic, idempotent Spanner upsert payload from Git sources."""
     if environment == "prod" and seed_demo:
@@ -536,21 +810,38 @@ def build_sync_payload(
     specs_list: list[dict[str, Any]] = []
     spec_defines_service: list[dict[str, Any]] = []
     chunk_entity_mentions: list[dict[str, Any]] = []
+    service_calls_api: list[dict[str, Any]] = []
+    req_applies_to_service: list[dict[str, Any]] = []
+    req_applies_to_api: list[dict[str, Any]] = []
 
     if specs_dir and specs_dir.exists():
         spec_files: list[dict[str, str]] = []
         for md_path in sorted(specs_dir.rglob("*.md")):
             rel = md_path.relative_to(specs_dir).as_posix()
-            if classify_spec_path(rel) is None:
+            if classify_spec_path(rel, include_docs=include_docs) is None:
                 continue
             spec_files.append({"path": f"specs/{rel}", "content": md_path.read_text(encoding="utf-8")})
 
-        specs_list, spec_chunks, spec_defines_service, chunk_entity_mentions = build_spec_documents_payload(
+        bundle = build_spec_bundle(
             spec_files,
             default_repo=repo,
+            branch=branch,
+            commit_sha=commit_sha,
             default_lifecycle_status="ACTIVE",
+            include_docs=include_docs,
         )
-        chunks.extend(spec_chunks)
+        specs_list = bundle.specs
+        chunks.extend(bundle.chunks)
+        spec_defines_service = bundle.spec_defines_service
+        chunk_entity_mentions = bundle.chunk_entity_mentions
+        service_calls_api = bundle.service_calls_api
+        req_applies_to_service = bundle.req_applies_to_service
+        req_applies_to_api = bundle.req_applies_to_api
+
+        catalog_api_ids = {a["api_id"] for a in apis}
+        for spec_api in bundle.apis:
+            if spec_api["api_id"] not in catalog_api_ids:
+                apis.append(spec_api)
 
     return SyncPayload(
         environment=environment,
@@ -562,7 +853,95 @@ def build_sync_payload(
         chunks=sorted(chunks, key=lambda x: x["chunk_id"]),
         spec_defines_service=spec_defines_service,
         chunk_entity_mentions=chunk_entity_mentions,
+        service_calls_api=service_calls_api,
+        req_applies_to_service=req_applies_to_service,
+        req_applies_to_api=req_applies_to_api,
     )
+
+
+def _has_approved_operation_gate(database: Any, repo: str) -> bool:
+    """Return True if an unexpired `GATE_2_OPERATION` or `GATE_3_PROD_DEPLOY` approval exists for `repo`."""
+    if not repo:
+        return False
+    now = int(time.time())
+    with database.snapshot() as snap:
+        rows = snap.execute_sql(
+            "SELECT details FROM AuditEvents "
+            "WHERE action_type = 'HITL_APPROVAL' "
+            "ORDER BY created_at DESC LIMIT 50"
+        )
+        for (details,) in rows:
+            parsed = json.loads(details) if isinstance(details, str) else dict(details or {})
+            if str(parsed.get("repo") or "").strip().strip("/") != repo:
+                continue
+            if str(parsed.get("gate_stage") or "").upper() not in {"GATE_2_OPERATION", "GATE_3_PROD_DEPLOY"}:
+                continue
+            if int(parsed.get("expires_at") or 0) >= now:
+                return True
+    return False
+
+
+def prune_merged_branch_in_spanner(
+    *,
+    repo: str,
+    branch: str,
+    project: str,
+    instance_id: str,
+    database_id: str,
+) -> dict[str, int]:
+    """Atomically delete stale `<repo>@<branch>` rows after a feature branch merges to `main`."""
+    clean_repo = repo.strip().strip("/")
+    clean_branch = branch.strip()
+    if not clean_repo or not clean_branch:
+        raise ValueError("Both repo and branch are required to prune a merged branch")
+    if is_default_branch(clean_branch):
+        raise ValueError(f"Refusing to prune protected default branch '{clean_branch}'")
+
+    from google.cloud import spanner
+
+    client = spanner.Client(project=project)
+    database = client.instance(instance_id).database(database_id)
+    deleted: dict[str, int] = {}
+
+    def _txn(transaction: Any) -> None:
+        params = {"repo": clean_repo, "branch": clean_branch}
+        ptypes = {"repo": spanner.param_types.STRING, "branch": spanner.param_types.STRING}
+
+        deleted["ChunkEntityMentions"] = int(
+            transaction.execute_update(
+                "DELETE FROM ChunkEntityMentions WHERE chunk_id IN ("
+                "SELECT chunk_id FROM DocumentChunks WHERE repo = @repo AND branch = @branch"
+                ")",
+                params=params,
+                param_types=ptypes,
+            )
+        )
+        deleted["DocumentChunks"] = int(
+            transaction.execute_update(
+                "DELETE FROM DocumentChunks WHERE repo = @repo AND branch = @branch",
+                params=params,
+                param_types=ptypes,
+            )
+        )
+        deleted["SpecDefinesService"] = int(
+            transaction.execute_update(
+                "DELETE FROM SpecDefinesService WHERE spec_id IN ("
+                "SELECT spec_id FROM Specs WHERE repo = @repo AND branch = @branch"
+                ")",
+                params=params,
+                param_types=ptypes,
+            )
+        )
+        deleted["Specs"] = int(
+            transaction.execute_update(
+                "DELETE FROM Specs WHERE repo = @repo AND branch = @branch",
+                params=params,
+                param_types=ptypes,
+            )
+        )
+
+    database.run_in_transaction(_txn)
+    return deleted
 
 
 def apply_payload_to_spanner(
@@ -574,26 +953,43 @@ def apply_payload_to_spanner(
     generate_embeddings: bool = True,
     ai_region: str | None = None,
     embedding_model: str | None = None,
+    scope_repo: str = "",
+    scope_branch: str = "",
 ) -> dict[str, int]:
-    """Idempotently upsert SyncPayload tables, edges, cached embeddings & prune orphan chunks."""
-    from google.cloud import spanner  # Imported lazily so offline tests require zero GCP SDK
+    """Idempotently upsert SyncPayload nodes, Apis, edges, cached embeddings & branch-scoped orphan pruning."""
+    from google.cloud import spanner
 
     client = spanner.Client(project=project)
     database = client.instance(instance_id).database(database_id)
     counts: dict[str, int] = {}
 
-    # 1. Inspect existing chunk hashes & embeddings per synced source_path (content-hash cache + orphan diff)
+    # 1. Inspect existing chunk hashes & embeddings strictly scoped to synced (repo, branch, source_path)
     synced_sources = sorted({c["source_path"] for c in payload.chunks})
     existing_chunk_state: dict[str, tuple[str, bool]] = {}
     existing_chunks_by_source: dict[str, set[str]] = {}
     if synced_sources:
         with database.snapshot() as snap:
-            rows = snap.execute_sql(
-                "SELECT chunk_id, source_path, content_sha256, embedding IS NOT NULL "
-                "FROM DocumentChunks WHERE source_path IN UNNEST(@paths)",
-                params={"paths": synced_sources},
-                param_types={"paths": spanner.param_types.Array(spanner.param_types.STRING)},
-            )
+            if scope_repo and scope_branch:
+                rows = snap.execute_sql(
+                    "SELECT chunk_id, source_path, content_sha256, embedding IS NOT NULL "
+                    "FROM DocumentChunks "
+                    "WHERE source_path IN UNNEST(@paths) "
+                    "AND (repo = @repo OR repo IS NULL) "
+                    "AND (branch = @branch OR branch IS NULL)",
+                    params={"paths": synced_sources, "repo": scope_repo, "branch": scope_branch},
+                    param_types={
+                        "paths": spanner.param_types.Array(spanner.param_types.STRING),
+                        "repo": spanner.param_types.STRING,
+                        "branch": spanner.param_types.STRING,
+                    },
+                )
+            else:
+                rows = snap.execute_sql(
+                    "SELECT chunk_id, source_path, content_sha256, embedding IS NOT NULL "
+                    "FROM DocumentChunks WHERE source_path IN UNNEST(@paths)",
+                    params={"paths": synced_sources},
+                    param_types={"paths": spanner.param_types.Array(spanner.param_types.STRING)},
+                )
             for cid, spath, csha, has_emb in rows:
                 existing_chunk_state[str(cid)] = (str(csha), bool(has_emb))
                 existing_chunks_by_source.setdefault(str(spath), set()).add(str(cid))
@@ -617,49 +1013,52 @@ def apply_payload_to_spanner(
                     model_name=embedding_model,
                 )
             except Exception:
-                # Graceful degradation: proceed with FTS + GraphRAG upsert if embedding API is unavailable
                 new_embeddings = {}
     counts["EmbeddingsComputed"] = len(new_embeddings)
     counts["EmbeddingsCacheSkipped"] = max(0, len(payload.chunks) - len(new_embeddings))
 
-    # 3. Inspect existing Services/Owners so SpecDefinesService FK edges never fail on new services
-    referenced_services = sorted({e["service_id"] for e in payload.spec_defines_service})
-    known_service_ids: set[str] = {s["service_id"] for s in payload.services}
-    missing_service_ids: list[str] = []
+    # 3. Inspect existing Services, Owners, Apis, and Requirements so all FK edges stay valid
+    #    and curated org_catalog rows (`domain != 'spec-discovered'`) are NEVER overwritten.
+    referenced_services: set[str] = {e["service_id"] for e in payload.spec_defines_service}
+    referenced_services.update(a["service_id"] for a in payload.apis)
+    referenced_services.update(e["service_id"] for e in payload.service_calls_api)
+    referenced_services.update(e["service_id"] for e in payload.req_applies_to_service)
+
+    known_service_domains: dict[str, str] = {s["service_id"]: str(s.get("domain", "")) for s in payload.services}
     if referenced_services:
         with database.snapshot() as snap:
-            for (sid,) in snap.execute_sql(
-                "SELECT service_id FROM Services WHERE service_id IN UNNEST(@sids)",
-                params={"sids": referenced_services},
+            for sid, dom in snap.execute_sql(
+                "SELECT service_id, domain FROM Services WHERE service_id IN UNNEST(@sids)",
+                params={"sids": sorted(referenced_services)},
                 param_types={"sids": spanner.param_types.Array(spanner.param_types.STRING)},
             ):
-                known_service_ids.add(str(sid))
-        missing_service_ids = [sid for sid in referenced_services if sid not in known_service_ids]
+                known_service_domains[str(sid)] = str(dom or "")
 
-    # Map missing service_ids to their declaring spec's owner_id (defaulting to team-spec-catalog)
+    missing_service_ids = sorted(referenced_services - set(known_service_domains.keys()))
     spec_owner_by_id = {sp["spec_id"]: (sp.get("owner_id") or "team-spec-catalog") for sp in payload.specs}
+    svc_to_owner: dict[str, str] = {}
+    for edge in payload.spec_defines_service:
+        svc_to_owner.setdefault(edge["service_id"], spec_owner_by_id.get(edge["spec_id"], "team-spec-catalog"))
+
     auto_owner_ids: set[str] = set()
     auto_services: list[dict[str, Any]] = []
-    if missing_service_ids:
-        svc_to_owner: dict[str, str] = {}
-        for edge in payload.spec_defines_service:
-            svc_to_owner.setdefault(edge["service_id"], spec_owner_by_id.get(edge["spec_id"], "team-spec-catalog"))
-        for sid in missing_service_ids:
-            oid = svc_to_owner.get(sid, "team-spec-catalog")[:64]
-            auto_owner_ids.add(oid)
-            auto_services.append(
-                {
-                    "service_id": sid,
-                    "service_name": sid,
-                    "tier": "TIER_2",
-                    "criticality": "MEDIUM",
-                    "owner_id": oid,
-                    "sla_target_pct": 99.9,
-                    "domain": "spec-discovered",
-                    "lifecycle_status": "ACTIVE",
-                    "description": f"Auto-registered service node discovered from specs/ frontmatter ({sid}).",
-                }
-            )
+    for sid in missing_service_ids:
+        oid = svc_to_owner.get(sid, "team-spec-catalog")[:64]
+        auto_owner_ids.add(oid)
+        known_service_domains[sid] = "spec-discovered"
+        auto_services.append(
+            {
+                "service_id": sid,
+                "service_name": sid,
+                "tier": "TIER_2",
+                "criticality": "MEDIUM",
+                "owner_id": oid,
+                "sla_target_pct": 99.9,
+                "domain": "spec-discovered",
+                "lifecycle_status": "ACTIVE",
+                "description": f"Auto-registered service node discovered from specs/ frontmatter ({sid}).",
+            }
+        )
 
     existing_owners: set[str] = {o["owner_id"] for o in payload.owners}
     auto_owners: list[dict[str, Any]] = []
@@ -684,6 +1083,70 @@ def apply_payload_to_spanner(
                     "escalation_lead": oid,
                 }
             )
+
+    referenced_apis: set[str] = {a["api_id"] for a in payload.apis}
+    referenced_apis.update(e["api_id"] for e in payload.service_calls_api)
+    referenced_apis.update(e["api_id"] for e in payload.req_applies_to_api)
+
+    existing_apis_meta: dict[str, tuple[str, dict[str, Any]]] = {}
+    if referenced_apis:
+        with database.snapshot() as snap:
+            for aid, svc_id, meta in snap.execute_sql(
+                "SELECT api_id, service_id, metadata FROM Apis WHERE api_id IN UNNEST(@aids)",
+                params={"aids": sorted(referenced_apis)},
+                param_types={"aids": spanner.param_types.Array(spanner.param_types.STRING)},
+            ):
+                parsed_meta = json.loads(meta) if isinstance(meta, str) else dict(meta or {})
+                existing_apis_meta[str(aid)] = (str(svc_id), parsed_meta)
+
+    apis_to_upsert: list[dict[str, Any]] = []
+    apis_by_id_payload = {a["api_id"]: a for a in payload.apis}
+    for api_rec in payload.apis:
+        aid = api_rec["api_id"]
+        is_spec_discovered = (api_rec.get("metadata") or {}).get("source") == "spec-discovered"
+        if aid in existing_apis_meta and is_spec_discovered:
+            existing_svc, existing_meta = existing_apis_meta[aid]
+            existing_dom = known_service_domains.get(existing_svc, "")
+            if existing_meta.get("source") != "spec-discovered" and existing_dom != "spec-discovered":
+                continue
+        apis_to_upsert.append(api_rec)
+
+    for call_edge in payload.service_calls_api:
+        aid = call_edge["api_id"]
+        if aid not in existing_apis_meta and aid not in apis_by_id_payload:
+            stub_svc = call_edge["service_id"]
+            apis_by_id_payload[aid] = {
+                "api_id": aid,
+                "service_id": stub_svc,
+                "http_method": "POST",
+                "http_path": f"/api/{aid}",
+                "api_version": "v1",
+                "lifecycle_status": "ACTIVE",
+                "criticality": call_edge.get("criticality", "MEDIUM"),
+                "is_public": False,
+                "latency_budget_ms": 500,
+                "description": f"Auto-registered target API referenced via calls_apis ({aid}).",
+                "metadata": {"source": "spec-discovered"},
+            }
+            apis_to_upsert.append(apis_by_id_payload[aid])
+
+    candidate_reqs: set[str] = {e["req_id"] for e in payload.req_applies_to_service}
+    candidate_reqs.update(e["req_id"] for e in payload.req_applies_to_api)
+    valid_reqs: set[str] = {r["req_id"] for r in payload.requirements}
+    if candidate_reqs:
+        with database.snapshot() as snap:
+            for (rid,) in snap.execute_sql(
+                "SELECT req_id FROM Requirements WHERE req_id IN UNNEST(@rids)",
+                params={"rids": sorted(candidate_reqs)},
+                param_types={"rids": spanner.param_types.Array(spanner.param_types.STRING)},
+            ):
+                valid_reqs.add(str(rid))
+
+    valid_req_svc_edges = [e for e in payload.req_applies_to_service if e["req_id"] in valid_reqs]
+    known_api_ids = set(existing_apis_meta.keys()) | {a["api_id"] for a in apis_to_upsert}
+    valid_req_api_edges = [
+        e for e in payload.req_applies_to_api if e["req_id"] in valid_reqs and e["api_id"] in known_api_ids
+    ]
 
     # 4. Atomic Read-Write Transaction: prune orphans + upsert nodes + edges + mentions
     def _txn(transaction: Any) -> None:
@@ -782,6 +1245,75 @@ def apply_payload_to_spanner(
             )
             counts["Services"] = len(all_services)
 
+        if apis_to_upsert:
+            transaction.insert_or_update(
+                table="Apis",
+                columns=(
+                    "api_id",
+                    "service_id",
+                    "http_method",
+                    "http_path",
+                    "api_version",
+                    "lifecycle_status",
+                    "criticality",
+                    "is_public",
+                    "latency_budget_ms",
+                    "description",
+                    "metadata",
+                    "updated_at",
+                ),
+                values=[
+                    (
+                        a["api_id"],
+                        a["service_id"],
+                        a.get("http_method", "POST"),
+                        a.get("http_path", f"/api/{a['api_id']}"),
+                        a.get("api_version", "v1"),
+                        a.get("lifecycle_status", "ACTIVE"),
+                        a.get("criticality", "MEDIUM"),
+                        bool(a.get("is_public", False)),
+                        int(a.get("latency_budget_ms", 500)),
+                        a.get("description", ""),
+                        json.dumps(a.get("metadata") or {}, sort_keys=True),
+                        spanner.COMMIT_TIMESTAMP,
+                    )
+                    for a in apis_to_upsert
+                ],
+            )
+        counts["Apis"] = len(apis_to_upsert)
+
+        if payload.service_calls_api:
+            transaction.insert_or_update(
+                table="ServiceCallsApi",
+                columns=("service_id", "api_id", "call_mode", "criticality"),
+                values=[
+                    (
+                        e["service_id"],
+                        e["api_id"],
+                        e.get("call_mode", "SYNC_HTTP"),
+                        e.get("criticality", "MEDIUM"),
+                    )
+                    for e in payload.service_calls_api
+                ],
+            )
+        counts["ServiceCallsApi"] = len(payload.service_calls_api)
+
+        if valid_req_svc_edges:
+            transaction.insert_or_update(
+                table="ReqAppliesToService",
+                columns=("req_id", "service_id"),
+                values=[(e["req_id"], e["service_id"]) for e in valid_req_svc_edges],
+            )
+        counts["ReqAppliesToService"] = len(valid_req_svc_edges)
+
+        if valid_req_api_edges:
+            transaction.insert_or_update(
+                table="ReqAppliesToApi",
+                columns=("req_id", "api_id"),
+                values=[(e["req_id"], e["api_id"]) for e in valid_req_api_edges],
+            )
+        counts["ReqAppliesToApi"] = len(valid_req_api_edges)
+
         if payload.specs:
             transaction.insert_or_update(
                 table="Specs",
@@ -794,6 +1326,9 @@ def apply_payload_to_spanner(
                     "source_path",
                     "owner_id",
                     "content_sha256",
+                    "repo",
+                    "branch",
+                    "commit_sha",
                     "updated_at",
                 ),
                 values=[
@@ -806,6 +1341,9 @@ def apply_payload_to_spanner(
                         sp["source_path"],
                         sp.get("owner_id"),
                         sp["content_sha256"],
+                        sp.get("repo"),
+                        sp.get("branch"),
+                        sp.get("commit_sha"),
                         spanner.COMMIT_TIMESTAMP,
                     )
                     for sp in payload.specs
@@ -856,6 +1394,9 @@ def apply_payload_to_spanner(
                         "section_heading",
                         "chunk_text",
                         "content_sha256",
+                        "repo",
+                        "branch",
+                        "commit_sha",
                         "embedding",
                         "updated_at",
                     ),
@@ -867,6 +1408,9 @@ def apply_payload_to_spanner(
                             c["section_heading"],
                             c["chunk_text"],
                             c["content_sha256"],
+                            c.get("repo"),
+                            c.get("branch"),
+                            c.get("commit_sha"),
                             new_embeddings[c["chunk_id"]],
                             spanner.COMMIT_TIMESTAMP,
                         )
@@ -884,6 +1428,9 @@ def apply_payload_to_spanner(
                         "section_heading",
                         "chunk_text",
                         "content_sha256",
+                        "repo",
+                        "branch",
+                        "commit_sha",
                         "updated_at",
                     ),
                     values=[
@@ -894,6 +1441,9 @@ def apply_payload_to_spanner(
                             c["section_heading"],
                             c["chunk_text"],
                             c["content_sha256"],
+                            c.get("repo"),
+                            c.get("branch"),
+                            c.get("commit_sha"),
                             spanner.COMMIT_TIMESTAMP,
                         )
                         for c in chunks_without_emb
@@ -935,28 +1485,58 @@ def sync_spec_files_to_spanner(
     project: str,
     instance_id: str,
     database_id: str,
+    branch: str = "main",
+    commit_sha: str = "",
+    merged_branch: str = "",
+    include_docs: bool = False,
     environment: str = "nonprod",
     default_lifecycle_status: str = "ACTIVE",
     generate_embeddings: bool = True,
     ai_region: str = "asia-southeast1",
     embedding_model: str | None = None,
 ) -> dict[str, Any]:
-    """Sync in-memory `specs/` Markdown files (e.g., from `POST /v1/specs/sync`) to Spanner."""
-    specs, chunks, spec_defines_service, chunk_entity_mentions = build_spec_documents_payload(
+    """Sync in-memory `specs/` (+ optional `docs/`) files to Spanner with branch isolation & merged-branch cleanup."""
+    norm_branch = normalize_branch(branch)
+    bundle = build_spec_bundle(
         files,
         default_repo=repo,
+        branch=norm_branch,
+        commit_sha=commit_sha,
         default_lifecycle_status=default_lifecycle_status,
+        include_docs=include_docs,
     )
+
+    auto_promoted = False
+    specs_out = list(bundle.specs)
+    if is_default_branch(norm_branch) and specs_out:
+        from google.cloud import spanner
+
+        db = spanner.Client(project=project).instance(instance_id).database(database_id)
+        if _has_approved_operation_gate(db, repo.strip().strip("/")):
+            promoted_specs: list[dict[str, Any]] = []
+            for sp in specs_out:
+                if sp.get("lifecycle_status") in {"DRAFT", "PROPOSED"}:
+                    updated = dict(sp)
+                    updated["lifecycle_status"] = "ACTIVE"
+                    promoted_specs.append(updated)
+                    auto_promoted = True
+                else:
+                    promoted_specs.append(sp)
+            specs_out = promoted_specs
+
     payload = SyncPayload(
         environment=environment,
         requirements=[],
         owners=[],
         services=[],
-        apis=[],
-        specs=specs,
-        chunks=chunks,
-        spec_defines_service=spec_defines_service,
-        chunk_entity_mentions=chunk_entity_mentions,
+        apis=bundle.apis,
+        specs=specs_out,
+        chunks=bundle.chunks,
+        spec_defines_service=bundle.spec_defines_service,
+        chunk_entity_mentions=bundle.chunk_entity_mentions,
+        service_calls_api=bundle.service_calls_api,
+        req_applies_to_service=bundle.req_applies_to_service,
+        req_applies_to_api=bundle.req_applies_to_api,
     )
     counts = apply_payload_to_spanner(
         payload,
@@ -966,11 +1546,30 @@ def sync_spec_files_to_spanner(
         generate_embeddings=generate_embeddings,
         ai_region=ai_region,
         embedding_model=embedding_model,
+        scope_repo=repo.strip().strip("/"),
+        scope_branch=norm_branch,
     )
+
+    merged_branch_pruned: dict[str, int] | None = None
+    clean_merged = (merged_branch or "").strip()
+    if clean_merged and is_default_branch(norm_branch) and not is_default_branch(clean_merged):
+        merged_branch_pruned = prune_merged_branch_in_spanner(
+            repo=repo,
+            branch=clean_merged,
+            project=project,
+            instance_id=instance_id,
+            database_id=database_id,
+        )
+
     return {
-        "repo": repo,
-        "spec_ids": [sp["spec_id"] for sp in specs],
+        "repo": repo.strip().strip("/"),
+        "branch": norm_branch,
+        "commit_sha": (commit_sha or "").strip(),
+        "auto_promoted_from_gate2": auto_promoted,
+        "spec_ids": [sp["spec_id"] for sp in specs_out],
+        "api_ids": [a["api_id"] for a in bundle.apis],
         "counts": counts,
+        "merged_branch_pruned": merged_branch_pruned,
         "content_digest": payload.content_digest()[:16],
     }
 
@@ -981,6 +1580,9 @@ def main() -> int:
     parser.add_argument("--effective-seed", default="spanner/seed_effective.yaml")
     parser.add_argument("--specs-dir", default="specs")
     parser.add_argument("--repo", default="", help="Optional repo slug (e.g., org/order-service) for multi-repo isolation")
+    parser.add_argument("--branch", default="main", help="Git branch name (feature branches isolate as <repo>@<branch>)")
+    parser.add_argument("--commit-sha", default="", help="Git commit SHA to stamp on synced specs and chunks")
+    parser.add_argument("--include-docs", action="store_true", help="Also ingest docs/*architecture*.md & docs/codemender-*.md")
     parser.add_argument("--env", default="nonprod", choices=["nonprod", "prod"])
     parser.add_argument("--project", default="")
     parser.add_argument("--instance", default="")
@@ -999,6 +1601,9 @@ def main() -> int:
         seed_demo=args.seed_demo,
         effective_seed_path=eff_path,
         repo=args.repo,
+        branch=args.branch,
+        commit_sha=args.commit_sha,
+        include_docs=args.include_docs,
     )
     overlays_loaded = sorted(
         {
@@ -1010,9 +1615,10 @@ def main() -> int:
     print(
         f"[OK] Spanner sync payload ready (env={payload.environment}, "
         f"reqs={len(payload.requirements)}, overlays={overlays_loaded}, services={len(payload.services)}, "
-        f"specs={len(payload.specs)}, chunks={len(payload.chunks)}, "
-        f"spec_services={len(payload.spec_defines_service)}, mentions={len(payload.chunk_entity_mentions)}, "
-        f"digest={payload.content_digest()[:12]})"
+        f"apis={len(payload.apis)}, specs={len(payload.specs)}, chunks={len(payload.chunks)}, "
+        f"spec_services={len(payload.spec_defines_service)}, calls_api={len(payload.service_calls_api)}, "
+        f"req_svc={len(payload.req_applies_to_service)}, req_api={len(payload.req_applies_to_api)}, "
+        f"mentions={len(payload.chunk_entity_mentions)}, digest={payload.content_digest()[:12]})"
     )
     if not args.dry_run and args.project and args.instance and args.database:
         counts = apply_payload_to_spanner(
@@ -1022,6 +1628,8 @@ def main() -> int:
             args.database,
             generate_embeddings=not args.no_embeddings,
             ai_region=args.ai_region,
+            scope_repo=args.repo,
+            scope_branch=args.branch,
         )
         print(f"[OK] Upserted live Spanner tables ({args.project}/{args.instance}/{args.database}): {counts}")
     return 0

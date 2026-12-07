@@ -50,6 +50,33 @@ tools:
       MATCH TRAIL (caller:Service)-[:DEPENDS_ON|CALLS_API]->{1,4}(target:Api {api_id: @api_id})
       RETURN DISTINCT caller.service_id, caller.service_name, caller.tier, target.api_id, target.lifecycle_status;
 
+  search_spec_chunks:
+    kind: spanner-sql
+    source: sdlc-spanner
+    readOnly: true
+    description: "Search indexed specs/ and docs/ chunks via Spanner FTS, defaulting to authoritative branches (main/master/prod or legacy NULL) unless a specific feature branch is requested."
+    parameters:
+      - name: query_text
+        type: string
+        description: "Full-text search query across spec/architecture/SAST document chunks."
+      - name: branch
+        type: string
+        default: "DEFAULT"
+        description: "Branch filter: 'DEFAULT' (main/master/prod/NULL) or an explicit feature branch name (e.g., feat/checkout)."
+        allowedValues:
+          - "^(DEFAULT|[a-zA-Z0-9._/\\-]{1,128})$"
+    statement: >-
+      SELECT chunk_id, source_path, doc_kind, section_heading, repo, branch, commit_sha,
+             SUBSTR(chunk_text, 1, 800) AS snippet
+      FROM DocumentChunks
+      WHERE SEARCH(search_tokens, @query_text)
+        AND (
+          (@branch = 'DEFAULT' AND (branch IN ('main', 'master', 'prod') OR branch IS NULL))
+          OR (@branch != 'DEFAULT' AND branch = @branch)
+        )
+      ORDER BY SCORE(search_tokens, @query_text) DESC
+      LIMIT 20;
+
   audit_security_compliance_impact:
     kind: spanner-sql
     source: sdlc-spanner
@@ -113,9 +140,11 @@ toolsets:
   impact-analyst:
     - query_governing_policies
     - analyze_api_blast_radius
+    - search_spec_chunks
   sdd-curator:
     - query_governing_policies
     - analyze_api_blast_radius
+    - search_spec_chunks
     - propose_adr_draft
   security-auditor:
     - query_governing_policies

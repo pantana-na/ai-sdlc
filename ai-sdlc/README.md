@@ -196,7 +196,8 @@ curl -s -o /dev/null -w "Unauthenticated HTTP %{http_code}\n" "${LIVE_MW_URL}/mc
    - **Step 1:** SDD structural gate (`validate_sdlc_gate.py --phase execution`) + Unit & PBT suite.
    - **Step 2:** CodeMender SAST gate (`cm find` or `SAST_MODE=FALLBACK_STATIC` via Ruff Bandit `--select S`).
    - **Step 2b:** Tamper-evident HITL Gate SHA-256 verification (`validate_sdlc_gate.py --verify-hitl-gate`, mandatory `GATE_3_PROD_DEPLOY` on `prod` with four-eyes enforcement in `sovereign`/`prod`).
-   - **Step 3 (Zero Spanner IAM):** Automatically posts `specs/{discovery,baseline,features,plan}/*.md` to `POST ${_MIDDLEWARE_URL}/v1/specs/sync` via OIDC (`roles/run.invoker` only), populating multi-repo `<repo>::<spec_id>` nodes, `SpecDefinesService`, `ChunkEntityMentions`, content-hash-cached 768-dim `gemini-embedding-001` vectors, and pruning orphaned chunks.
+   - **Step 3 (Zero Spanner IAM):** Automatically posts `specs/{discovery,baseline,features,plan}/*.md` (+ optional `docs/*architecture*.md` & `docs/codemender-*.md` via `_INCLUDE_DOCS`) to `POST ${_MIDDLEWARE_URL}/v1/specs/sync` via OIDC (`roles/run.invoker` only), populating multi-repo/multi-branch `<repo>::<spec_id>` (or `<repo>@<branch>::<spec_id>` on feature branches), `Apis`, `SpecDefinesService`, `ServiceCallsApi`, `ReqAppliesToService`, `ReqAppliesToApi`, `ChunkEntityMentions`, content-hash-cached 768-dim `gemini-embedding-001` vectors, and pruning orphaned chunks (plus stale merged feature branches via `_MERGED_BRANCH` or `DELETE /v1/specs/branch`).
+   - *(Tip for empty greenfield repos: initialize with a `README.md` on GitHub/GitLab so `main` exists as the protected default branch from day 0 before cutting `feat/*` branches.)*
 2. **Human HITL Gate Approval (One-Click Browser SSO UI or 1-Line CLI):**
    - `ai-sdlc-hitl-gate-<env>-ui` runs with **Direct Cloud Run IAP (`iap_enabled = true`)** and grants `roles/iap.httpsResourceAccessor` strictly to `IAP_ALLOWED_PRINCIPALS` (scale-to-zero \$0 idle), while `ai-sdlc-hitl-gate-<env>` serves Cloud Run IAM API/CLI traffic — both sharing Secret Manager `HITL_HMAC_SECRET` and Cloud Spanner `AuditEvents`.
    - When the IDE agent opens `GATE_1_INCEPTION`, `GATE_2A_PRE_CODE`, `GATE_2_OPERATION`, or `GATE_3_PROD_DEPLOY` via MCP `open_phase_gate`, click the returned `approval_ui_url` directly in your browser (1-click Google Sign-In SSO) **or** run:
@@ -214,7 +215,7 @@ curl -s -o /dev/null -w "Unauthenticated HTTP %{http_code}\n" "${LIVE_MW_URL}/mc
 ## 5. Local Verification & Zero-Residual Teardown Audit
 ```bash
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/pytest -v                         # 63 Deterministic Unit + Hypothesis PBT tests
+.venv/bin/pytest -v                         # 66 Deterministic Unit + Hypothesis PBT tests
 .venv/bin/ruff check .                      # Static quality check (0 errors)
 ./scripts/verify_zero_residual.sh --env nonprod --project "${PROJECT_ID}" --region "${REGION}"
 ```

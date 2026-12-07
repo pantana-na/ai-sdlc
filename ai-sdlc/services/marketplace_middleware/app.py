@@ -802,9 +802,16 @@ class SpecsSyncRequest(BaseModel):
     repo: str
     commit_sha: str = ""
     branch: str = "main"
+    merged_branch: str = ""
+    include_docs: bool = False
     lifecycle_status: str = "ACTIVE"
     generate_embeddings: bool = True
     files: list[SpecFileItem]
+
+
+class BranchPruneRequest(BaseModel):
+    repo: str
+    branch: str
 
 
 class JsonRpcRequest(BaseModel):
@@ -904,15 +911,21 @@ async def sync_specs_endpoint(
     req: SpecsSyncRequest,
     _caller: str = Depends(require_zero_trust_auth),
 ) -> dict[str, Any]:
-    """Centralized Zero-Trust multi-repo `specs/` sync endpoint (zero Spanner IAM needed in app repos)."""
+    """Centralized Zero-Trust multi-repo/multi-branch `specs/` (+ optional `docs/`) sync endpoint."""
     clean_repo = req.repo.strip().strip("/")
     if not re.fullmatch(r"[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+){0,3}", clean_repo):
         raise HTTPException(status_code=400, detail=f"Invalid repo slug: {req.repo!r}")
+    clean_branch = (req.branch or "main").strip()
+    if not re.fullmatch(r"[a-zA-Z0-9._/\-]{1,128}", clean_branch):
+        raise HTTPException(status_code=400, detail=f"Invalid branch name: {req.branch!r}")
+    clean_merged = (req.merged_branch or "").strip()
+    if clean_merged and not re.fullmatch(r"[a-zA-Z0-9._/\-]{1,128}", clean_merged):
+        raise HTTPException(status_code=400, detail=f"Invalid merged_branch name: {req.merged_branch!r}")
     if not req.files or len(req.files) > 100:
         raise HTTPException(status_code=400, detail="files must contain between 1 and 100 Markdown documents")
 
     clean_status = req.lifecycle_status.strip().upper()
-    if clean_status not in {"DRAFT", "PROPOSED", "ACTIVE", "IMPLEMENTED", "SUPERSEDED"}:
+    if clean_status not in {"DRAFT", "PROPOSED", "APPROVED", "ACTIVE", "IMPLEMENTED", "SUPERSEDED"}:
         raise HTTPException(status_code=400, detail=f"Unsupported lifecycle_status: {req.lifecycle_status!r}")
 
     screening_sources: set[str] = set()
@@ -929,7 +942,7 @@ async def sync_specs_endpoint(
             )
         file_dicts.append({"path": item.path, "content": item.content})
 
-    from spanner.sync.spanner_sync import build_spec_documents_payload, sync_spec_files_to_spanner
+    from spanner.sync.spanner_sync import build_spec_bundle, sync_spec_files_to_spanner
 
     project = os.getenv("GCP_PROJECT", "").strip()
     instance_id = os.getenv("SPANNER_INSTANCE", "").strip()
@@ -937,24 +950,33 @@ async def sync_specs_endpoint(
     ai_region = os.getenv("AI_REGION", "asia-southeast1").strip()
 
     if not (project and instance_id and database_id):
-        specs, chunks, spec_svcs, mentions = build_spec_documents_payload(
+        bundle = build_spec_bundle(
             file_dicts,
             default_repo=clean_repo,
+            branch=clean_branch,
+            commit_sha=req.commit_sha,
             default_lifecycle_status=clean_status,
+            include_docs=req.include_docs,
         )
         return {
             "status": "DRY_RUN_NO_SPANNER",
             "persisted_in_spanner": False,
             "repo": clean_repo,
+            "branch": clean_branch,
             "commit_sha": req.commit_sha,
-            "branch": req.branch,
             "screening": sorted(screening_sources),
-            "spec_ids": [sp["spec_id"] for sp in specs],
+            "spec_ids": [sp["spec_id"] for sp in bundle.specs],
+            "api_ids": [a["api_id"] for a in bundle.apis],
+            "merged_branch_pruned": {"branch": clean_merged, "dry_run": True} if clean_merged else None,
             "counts": {
-                "Specs": len(specs),
-                "DocumentChunks": len(chunks),
-                "SpecDefinesService": len(spec_svcs),
-                "ChunkEntityMentions": len(mentions),
+                "Specs": len(bundle.specs),
+                "DocumentChunks": len(bundle.chunks),
+                "Apis": len(bundle.apis),
+                "SpecDefinesService": len(bundle.spec_defines_service),
+                "ServiceCallsApi": len(bundle.service_calls_api),
+                "ReqAppliesToService": len(bundle.req_applies_to_service),
+                "ReqAppliesToApi": len(bundle.req_applies_to_api),
+                "ChunkEntityMentions": len(bundle.chunk_entity_mentions),
             },
         }
 
@@ -962,6 +984,10 @@ async def sync_specs_endpoint(
         sync_spec_files_to_spanner,
         file_dicts,
         repo=clean_repo,
+        branch=clean_branch,
+        commit_sha=req.commit_sha,
+        merged_branch=clean_merged,
+        include_docs=req.include_docs,
         project=project,
         instance_id=instance_id,
         database_id=database_id,
@@ -973,11 +999,55 @@ async def sync_specs_endpoint(
     return {
         "status": "OK",
         "persisted_in_spanner": True,
-        "repo": clean_repo,
-        "commit_sha": req.commit_sha,
-        "branch": req.branch,
         "screening": sorted(screening_sources),
         **result,
+    }
+
+
+@app.delete("/v1/specs/branch")
+async def delete_specs_branch_endpoint(
+    repo: str,
+    branch: str,
+    _caller: str = Depends(require_zero_trust_auth),
+) -> dict[str, Any]:
+    """Delete stale feature-branch `Specs` & `DocumentChunks` rows after PR merge (never deletes default branches)."""
+    from spanner.sync.spanner_sync import is_default_branch, prune_merged_branch_in_spanner
+
+    clean_repo = repo.strip().strip("/")
+    clean_branch = branch.strip()
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+){0,3}", clean_repo):
+        raise HTTPException(status_code=400, detail=f"Invalid repo slug: {repo!r}")
+    if not re.fullmatch(r"[a-zA-Z0-9._/\-]{1,128}", clean_branch):
+        raise HTTPException(status_code=400, detail=f"Invalid branch name: {branch!r}")
+    if is_default_branch(clean_branch):
+        raise HTTPException(status_code=400, detail=f"Refusing to delete protected default branch '{clean_branch}'")
+
+    project = os.getenv("GCP_PROJECT", "").strip()
+    instance_id = os.getenv("SPANNER_INSTANCE", "").strip()
+    database_id = os.getenv("SPANNER_DATABASE", "").strip()
+    if not (project and instance_id and database_id):
+        return {
+            "status": "DRY_RUN_NO_SPANNER",
+            "persisted_in_spanner": False,
+            "repo": clean_repo,
+            "branch": clean_branch,
+            "deleted": {"Specs": 0, "DocumentChunks": 0, "SpecDefinesService": 0, "ChunkEntityMentions": 0},
+        }
+
+    deleted = await asyncio.to_thread(
+        prune_merged_branch_in_spanner,
+        repo=clean_repo,
+        branch=clean_branch,
+        project=project,
+        instance_id=instance_id,
+        database_id=database_id,
+    )
+    return {
+        "status": "OK",
+        "persisted_in_spanner": True,
+        "repo": clean_repo,
+        "branch": clean_branch,
+        "deleted": deleted,
     }
 
 
