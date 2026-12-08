@@ -166,7 +166,8 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
   for mw_role in \
     roles/aiplatform.user \
     roles/modelarmor.user \
-    roles/dlp.user; do
+    roles/dlp.user \
+    roles/monitoring.metricWriter; do
     gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
       --member="serviceAccount:${MW_SA}" \
       --role="${mw_role}" \
@@ -185,6 +186,7 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
     roles/modelarmor.user \
     roles/dlp.user \
     roles/logging.logWriter \
+    roles/monitoring.metricWriter \
     roles/cloudtrace.agent; do
     gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
       --member="serviceAccount:${AGENT_SA}" \
@@ -305,7 +307,8 @@ if gcloud iam service-accounts describe "${MW_SA}" --project="${PROJECT_ID}" >/d
   for mw_role in \
     roles/aiplatform.user \
     roles/modelarmor.user \
-    roles/dlp.user; do
+    roles/dlp.user \
+    roles/monitoring.metricWriter; do
     gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
       --member="serviceAccount:${MW_SA}" \
       --role="${mw_role}" \

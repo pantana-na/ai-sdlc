@@ -21,6 +21,7 @@ import json
 import os
 import re
 import time
+import uuid
 from typing import Any
 from urllib.parse import urlparse
 
@@ -101,12 +102,29 @@ UNIFIED_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "run_codemender_audit",
-        "description": "Query open SecurityFindings in Spanner and invoke the Security & CodeMender agent on agent_runtime.",
+        "description": (
+            "Query persisted SecurityFindings in Spanner (<2s fast default mode='cached') or dispatch an async "
+            "long-running CodeMender/SAIF agent scan (mode='async', returning job_id immediately for polling via "
+            "get_audit_job_status)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["cached", "async", "sync"],
+                    "default": "cached",
+                    "description": "'cached' (<2s Spanner read), 'async' (<2s LRO job dispatch), or 'sync' (bounded <=90s).",
+                },
+                "include_agent_summary": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true with default mode, dispatches an async agent scan instead of returning cached findings only.",
+                },
                 "prompt": {"type": "string", "default": "Audit open High and Critical security findings and SAIF controls."},
                 "min_severity": {"type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"], "default": "HIGH"},
+                "repo": {"type": "string", "default": "", "description": "Optional target repository slug."},
+                "commit_sha": {"type": "string", "default": "", "description": "Optional target commit SHA."},
                 "session_id": {"type": "string", "default": "mcp-security-session"},
             },
             "additionalProperties": False,
@@ -115,17 +133,44 @@ UNIFIED_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "run_autonomous_pr_task",
-        "description": "Dispatch an isolated, PR-only coding task to the Autonomous Coding Agent on agent_runtime.",
+        "description": (
+            "Dispatch an isolated, PR-only coding task to the Autonomous Coding Agent on agent_runtime "
+            "(defaults to non-blocking mode='async' returning job_id for get_audit_job_status polling)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "Approved SDD task specification for PR generation."},
+                "mode": {
+                    "type": "string",
+                    "enum": ["async", "sync"],
+                    "default": "async",
+                    "description": "'async' (<2s LRO job dispatch, recommended) or 'sync' (bounded <=90s).",
+                },
+                "repo": {"type": "string", "default": "", "description": "Optional target repository slug."},
+                "commit_sha": {"type": "string", "default": "", "description": "Optional target commit SHA."},
                 "session_id": {"type": "string", "default": "mcp-coder-session"},
             },
             "required": ["prompt"],
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "requiresHitl": True},
+    },
+    {
+        "name": "get_audit_job_status",
+        "description": (
+            "Poll status and results of an asynchronous CodeMender audit or autonomous PR job "
+            "(PENDING | RUNNING | SUCCEEDED | FAILED) persisted in Cloud Spanner AuditJobs (<1s)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Async job identifier returned by run_codemender_audit or run_autonomous_pr_task."},
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
     },
     {
         "name": "open_phase_gate",
@@ -547,8 +592,259 @@ def _query_spanner_security_findings(min_severity: str = "HIGH") -> dict[str, An
     }
 
 
-async def _invoke_agent_runtime(target_agent: str, prompt: str, session_id: str) -> dict[str, Any]:
+_AUDIT_JOB_STORE: dict[str, dict[str, Any]] = {}
+_ACTIVE_BG_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _sync_agent_timeout_sec() -> float:
+    """Hard sync MCP timeout ceiling (<= 120s, default 90s) so `/mcp` never exceeds the 180s IDE deadline."""
+    raw = float(os.getenv("SYNC_AGENT_TIMEOUT_SEC", "90"))
+    return max(5.0, min(120.0, raw))
+
+
+def _async_agent_timeout_sec() -> float:
+    """Bounded async LRO worker deadline (default 900s / 15m, max 3600s)."""
+    raw = float(os.getenv("ASYNC_AGENT_TIMEOUT_SEC", "900"))
+    return max(30.0, min(3600.0, raw))
+
+
+def _persist_audit_job_create(job: dict[str, Any]) -> bool:
+    """Persist a new `AuditJobs` row to Cloud Spanner (or offline store when Spanner is unconfigured)."""
+    project = os.getenv("GCP_PROJECT", "").strip()
+    instance_id = os.getenv("SPANNER_INSTANCE", "").strip()
+    database_id = os.getenv("SPANNER_DATABASE", "").strip()
+    if not (project and instance_id and database_id):
+        _AUDIT_JOB_STORE[job["job_id"]] = dict(job)
+        return False
+
+    from google.cloud import spanner
+
+    db = spanner.Client(project=project).instance(instance_id).database(database_id)
+    with db.batch() as batch:
+        batch.insert_or_update(
+            table="AuditJobs",
+            columns=(
+                "job_id",
+                "job_type",
+                "repo",
+                "commit_sha",
+                "status",
+                "stage",
+                "prompt",
+                "min_severity",
+                "started_at",
+                "updated_at",
+                "result_summary",
+                "error",
+            ),
+            values=[
+                (
+                    job["job_id"],
+                    job["job_type"],
+                    job.get("repo") or None,
+                    job.get("commit_sha") or None,
+                    job["status"],
+                    job["stage"],
+                    job.get("prompt") or None,
+                    job.get("min_severity") or None,
+                    spanner.COMMIT_TIMESTAMP,
+                    spanner.COMMIT_TIMESTAMP,
+                    json.dumps(job.get("result_summary"), sort_keys=True) if job.get("result_summary") is not None else None,
+                    job.get("error") or None,
+                )
+            ],
+        )
+    return True
+
+
+def _persist_audit_job_update(
+    job_id: str,
+    *,
+    status: str,
+    stage: str,
+    result_summary: dict[str, Any] | None = None,
+    error: str | None = None,
+) -> None:
+    """Update an existing `AuditJobs` row status/stage/result in Spanner (or offline store)."""
+    project = os.getenv("GCP_PROJECT", "").strip()
+    instance_id = os.getenv("SPANNER_INSTANCE", "").strip()
+    database_id = os.getenv("SPANNER_DATABASE", "").strip()
+    if not (project and instance_id and database_id):
+        cur = _AUDIT_JOB_STORE.get(job_id)
+        if cur is not None:
+            cur["status"] = status
+            cur["stage"] = stage
+            cur["updated_at"] = int(time.time())
+            if result_summary is not None:
+                cur["result_summary"] = result_summary
+            if error is not None:
+                cur["error"] = error
+        return
+
+    from google.cloud import spanner
+
+    db = spanner.Client(project=project).instance(instance_id).database(database_id)
+    with db.batch() as batch:
+        batch.update(
+            table="AuditJobs",
+            columns=("job_id", "status", "stage", "updated_at", "result_summary", "error"),
+            values=[
+                (
+                    job_id,
+                    status,
+                    stage,
+                    spanner.COMMIT_TIMESTAMP,
+                    json.dumps(result_summary, sort_keys=True) if result_summary is not None else None,
+                    error[:4000] if error else None,
+                )
+            ],
+        )
+
+
+def _lookup_audit_job(job_id: str) -> dict[str, Any]:
+    """Read an `AuditJobs` record from Spanner (or offline store) in < 1s."""
+    clean_id = job_id.strip()
+    project = os.getenv("GCP_PROJECT", "").strip()
+    instance_id = os.getenv("SPANNER_INSTANCE", "").strip()
+    database_id = os.getenv("SPANNER_DATABASE", "").strip()
+    if not (project and instance_id and database_id):
+        rec = _AUDIT_JOB_STORE.get(clean_id)
+        if rec is None:
+            return {"status": "NOT_FOUND", "job_id": clean_id, "persisted_in_spanner": False}
+        return {**rec, "status": "OK", "persisted_in_spanner": False, "job_status": rec["status"]}
+
+    from google.cloud import spanner
+
+    db = spanner.Client(project=project).instance(instance_id).database(database_id)
+    with db.snapshot() as snap:
+        rows = list(
+            snap.execute_sql(
+                "SELECT job_id, job_type, repo, commit_sha, status, stage, min_severity, "
+                "started_at, updated_at, result_summary, error "
+                "FROM AuditJobs WHERE job_id = @jid LIMIT 1",
+                params={"jid": clean_id},
+                param_types={"jid": spanner.param_types.STRING},
+            )
+        )
+    if not rows:
+        return {"status": "NOT_FOUND", "job_id": clean_id, "persisted_in_spanner": True}
+    jid, jtype, repo, sha, jstatus, stage, min_sev, started_at, updated_at, res_sum, err = rows[0]
+    parsed_res = json.loads(res_sum) if isinstance(res_sum, str) else (dict(res_sum) if res_sum else None)
+    return {
+        "status": "OK",
+        "persisted_in_spanner": True,
+        "job_id": jid,
+        "job_type": jtype,
+        "repo": repo or "",
+        "commit_sha": sha or "",
+        "job_status": jstatus,
+        "stage": stage,
+        "min_severity": min_sev or "",
+        "started_at": started_at.isoformat() if hasattr(started_at, "isoformat") else str(started_at),
+        "updated_at": updated_at.isoformat() if hasattr(updated_at, "isoformat") else str(updated_at),
+        "result_summary": parsed_res,
+        "error": err,
+    }
+
+
+async def _run_async_agent_job(
+    *,
+    job_id: str,
+    target_agent: str,
+    prompt: str,
+    session_id: str,
+    extra_context: dict[str, Any] | None = None,
+) -> None:
+    """Background worker executing a long-running agent job and persisting terminal status to `AuditJobs`."""
+    try:
+        await asyncio.to_thread(_persist_audit_job_update, job_id, status="RUNNING", stage="EXECUTING_AGENT_RUNTIME")
+        agent_res = await _invoke_agent_runtime(
+            target_agent,
+            prompt,
+            session_id,
+            timeout_sec=_async_agent_timeout_sec(),
+        )
+        ok = agent_res.get("status") == "OK"
+        summary = {"agent_analysis": agent_res, **(extra_context or {})}
+        await asyncio.to_thread(
+            _persist_audit_job_update,
+            job_id,
+            status="SUCCEEDED" if ok else "FAILED",
+            stage="COMPLETED" if ok else str(agent_res.get("status", "FAILED")),
+            result_summary=summary,
+            error=None if ok else str(agent_res.get("reason") or agent_res.get("detail") or "Agent job failed"),
+        )
+    except Exception as exc:
+        await asyncio.to_thread(
+            _persist_audit_job_update,
+            job_id,
+            status="FAILED",
+            stage="ERROR",
+            error=str(exc),
+        )
+
+
+async def _dispatch_async_audit_job(
+    *,
+    job_type: str,
+    target_agent: str,
+    prompt: str,
+    session_id: str,
+    repo: str = "",
+    commit_sha: str = "",
+    min_severity: str = "",
+    extra_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Create a Spanner `AuditJobs` row, start background worker, and return immediately (<2s)."""
+    prefix = "audit" if job_type == "CODEMENDER_AUDIT" else "prjob"
+    job_id = f"{prefix}-{uuid.uuid4().hex[:16]}"
+    now = int(time.time())
+    job_record: dict[str, Any] = {
+        "job_id": job_id,
+        "job_type": job_type,
+        "repo": repo.strip()[:256],
+        "commit_sha": commit_sha.strip()[:64],
+        "status": "RUNNING",
+        "stage": "DISPATCHED",
+        "prompt": prompt[:4000],
+        "min_severity": min_severity[:16],
+        "started_at": now,
+        "updated_at": now,
+        "result_summary": extra_context,
+        "error": None,
+    }
+    persisted = await asyncio.to_thread(_persist_audit_job_create, job_record)
+    task = asyncio.create_task(
+        _run_async_agent_job(
+            job_id=job_id,
+            target_agent=target_agent,
+            prompt=prompt,
+            session_id=session_id,
+            extra_context=extra_context,
+        )
+    )
+    _ACTIVE_BG_TASKS.add(task)
+    task.add_done_callback(_ACTIVE_BG_TASKS.discard)
+    return {
+        "job_id": job_id,
+        "job_type": job_type,
+        "status": "RUNNING",
+        "stage": "DISPATCHED",
+        "persisted_in_spanner": persisted,
+        "poll_tool": "get_audit_job_status",
+        "as_of_timestamp": now,
+    }
+
+
+async def _invoke_agent_runtime(
+    target_agent: str,
+    prompt: str,
+    session_id: str,
+    *,
+    timeout_sec: float | None = None,
+) -> dict[str, Any]:
     """Invoke deployed Vertex AI Agent Engine (`agent_runtime`) or Cloud Run agent endpoint."""
+    effective_timeout = _sync_agent_timeout_sec() if timeout_sec is None else float(timeout_sec)
     engine_resource = os.getenv("AGENT_ENGINE_RESOURCE_NAME", "").strip()
     ai_region = os.getenv("AI_REGION", "asia-southeast1").strip()
     if not engine_resource:
@@ -580,13 +876,17 @@ async def _invoke_agent_runtime(target_agent: str, prompt: str, session_id: str)
         }
 
     try:
-        async with httpx.AsyncClient(timeout=180.0) as client:
+        async with httpx.AsyncClient(timeout=effective_timeout) as client:
             resp = await client.post(url, headers=headers, json=payload)
     except httpx.TimeoutException:
         return {
-            "status": "UPSTREAM_UNAVAILABLE_DEGRADED",
+            "status": "TIMEOUT_DEGRADED",
             "target_agent": target_agent,
-            "reason": "Upstream agent_runtime request timed out after 180s",
+            "timeout_sec": effective_timeout,
+            "reason": (
+                f"Upstream agent_runtime request exceeded bounded deadline ({effective_timeout:.0f}s); "
+                "retry with mode='async' and poll via get_audit_job_status(job_id)."
+            ),
         }
     if resp.status_code >= 400:
         return {
@@ -1140,24 +1440,93 @@ async def mcp_endpoint(
 
         if tool_name == "run_codemender_audit":
             min_sev = str(args.get("min_severity", "HIGH")).upper()
+            raw_mode = str(args.get("mode") or "").strip().lower()
+            include_agent = bool(args.get("include_agent_summary", False))
+            mode = raw_mode if raw_mode in ("cached", "async", "sync") else ("async" if include_agent else "cached")
             findings = await asyncio.to_thread(_query_spanner_security_findings, min_sev)
+
+            if mode == "cached":
+                return _mcp_tool_response(
+                    rpc.id,
+                    {
+                        "tool": tool_name,
+                        "mode": "cached",
+                        "status": "OK",
+                        "as_of_timestamp": int(time.time()),
+                        "spanner_findings": findings,
+                        "hint": "Fast Spanner SecurityFindings read (<2s). Pass mode='async' to start a live agent scan.",
+                    },
+                )
+
+            prompt_txt = str(args.get("prompt", f"Audit open >= {min_sev} findings."))
+            session_id = str(args.get("session_id", "mcp-security-session"))
+            if mode == "async":
+                job_info = await _dispatch_async_audit_job(
+                    job_type="CODEMENDER_AUDIT",
+                    target_agent="security_codemender",
+                    prompt=prompt_txt,
+                    session_id=session_id,
+                    repo=str(args.get("repo", "")),
+                    commit_sha=str(args.get("commit_sha", "")),
+                    min_severity=min_sev,
+                    extra_context={"spanner_findings": findings},
+                )
+                return _mcp_tool_response(
+                    rpc.id,
+                    {
+                        "tool": tool_name,
+                        "mode": "async",
+                        **job_info,
+                        "spanner_findings": findings,
+                    },
+                )
+
             agent_res = await _invoke_agent_runtime(
                 "security_codemender",
-                str(args.get("prompt", f"Audit open >= {min_sev} findings.")),
-                str(args.get("session_id", "mcp-security-session")),
+                prompt_txt,
+                session_id,
+                timeout_sec=_sync_agent_timeout_sec(),
             )
             return _mcp_tool_response(
                 rpc.id,
-                {"tool": tool_name, "spanner_findings": findings, "agent_analysis": agent_res},
+                {
+                    "tool": tool_name,
+                    "mode": "sync",
+                    "as_of_timestamp": int(time.time()),
+                    "spanner_findings": findings,
+                    "agent_analysis": agent_res,
+                },
             )
 
         if tool_name == "run_autonomous_pr_task":
             prompt = str(args.get("prompt", "")).strip()
             if not prompt:
                 raise HTTPException(status_code=400, detail="prompt is required")
-            payload = await _invoke_agent_runtime(
-                "autonomous_coder", prompt, str(args.get("session_id", "mcp-coder-session"))
+            mode = str(args.get("mode", "async")).strip().lower()
+            session_id = str(args.get("session_id", "mcp-coder-session"))
+            if mode == "sync":
+                payload = await _invoke_agent_runtime(
+                    "autonomous_coder",
+                    prompt,
+                    session_id,
+                    timeout_sec=_sync_agent_timeout_sec(),
+                )
+                return _mcp_tool_response(rpc.id, {"tool": tool_name, "mode": "sync", **payload})
+            job_info = await _dispatch_async_audit_job(
+                job_type="AUTONOMOUS_PR_TASK",
+                target_agent="autonomous_coder",
+                prompt=prompt,
+                session_id=session_id,
+                repo=str(args.get("repo", "")),
+                commit_sha=str(args.get("commit_sha", "")),
             )
+            return _mcp_tool_response(rpc.id, {"tool": tool_name, "mode": "async", **job_info})
+
+        if tool_name == "get_audit_job_status":
+            job_id = str(args.get("job_id", "")).strip()
+            if not job_id:
+                raise HTTPException(status_code=400, detail="job_id is required")
+            payload = await asyncio.to_thread(_lookup_audit_job, job_id)
             return _mcp_tool_response(rpc.id, payload)
 
         if tool_name == "open_phase_gate":

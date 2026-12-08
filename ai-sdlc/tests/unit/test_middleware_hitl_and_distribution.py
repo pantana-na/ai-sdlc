@@ -56,7 +56,8 @@ def test_middleware_enforces_zero_trust_auth_and_dual_health_probes() -> None:
     tools_resp = client.post("/mcp", json={"method": "tools/list"}, headers=headers)
     assert tools_resp.status_code == 200
     tools = tools_resp.json()["result"]["tools"]
-    assert len(tools) == 9
+    assert len(tools) == 10
+    assert any(t["name"] == "get_audit_job_status" for t in tools)
     for tool in tools:
         assert "inputSchema" in tool and tool["inputSchema"]["type"] == "object"
         assert "description" in tool
@@ -1208,3 +1209,199 @@ def test_validate_sdlc_gate_frontend_subfolder_echo_stub_gcloudignore_scan_hygie
     )
     ml_hitl = gate_mod.audit_cloudbuild_yaml(tmp_path, workload_type="hybrid")
     assert ml_hitl["valid"] is True, f"Multi-line HITL script falsely flagged: {ml_hitl['errors']}"
+
+
+def test_async_lro_audit_jobs_sync_timeout_adk_context_cache_and_monitoring_iam(monkeypatch) -> None:
+    import asyncio
+    import sys
+    import types
+
+    import httpx
+    from hypothesis import given
+    from hypothesis import strategies as st
+
+    import agents.adk_runtime as adk_mod
+    import services.marketplace_middleware.app as mw_mod
+
+    toolkit_root = Path(__file__).resolve().parents[2]
+    monkeypatch.delenv("SPANNER_INSTANCE", raising=False)
+    mw_mod._AUDIT_JOB_STORE.clear()
+
+    # 1. Fast default run_codemender_audit (mode='cached') NEVER calls agent_runtime (<2s Spanner path)
+    called_agent: list[str] = []
+
+    async def _fake_agent(target_agent: str, prompt: str, session_id: str, *, timeout_sec=None):
+        called_agent.append(target_agent)
+        return {"status": "OK", "target_agent": target_agent, "agent_output": {"summary": "done"}}
+
+    monkeypatch.setattr(mw_mod, "_invoke_agent_runtime", _fake_agent)
+    monkeypatch.setattr(
+        mw_mod,
+        "_query_spanner_security_findings",
+        lambda sev: {"status": "OK", "min_severity": sev, "count": 0, "findings": []},
+    )
+
+    client = TestClient(mw_mod.app)
+    headers = {"Authorization": "Bearer verified-oidc-test-token-12345"}
+
+    fast_resp = client.post(
+        "/mcp",
+        headers=headers,
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_codemender_audit", "arguments": {}}},
+    )
+    assert fast_resp.status_code == 200
+    fast_body = fast_resp.json()["result"]["structuredContent"]
+    assert fast_body["mode"] == "cached"
+    assert fast_body["status"] == "OK"
+    assert "as_of_timestamp" in fast_body
+    assert called_agent == []
+
+    # 2. Async LRO run_codemender_audit (mode='async') returns job_id immediately and completes via get_audit_job_status
+    async_resp = client.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "run_codemender_audit",
+                "arguments": {"mode": "async", "repo": "org/app", "commit_sha": "abc1234"},
+            },
+        },
+    )
+    assert async_resp.status_code == 200
+    async_body = async_resp.json()["result"]["structuredContent"]
+    assert async_body["mode"] == "async"
+    assert async_body["status"] == "RUNNING"
+    assert async_body["poll_tool"] == "get_audit_job_status"
+    job_id = async_body["job_id"]
+    assert job_id.startswith("audit-")
+
+    poll_resp = client.post(
+        "/mcp",
+        headers=headers,
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_audit_job_status", "arguments": {"job_id": job_id}}},
+    )
+    assert poll_resp.status_code == 200
+    poll_body = poll_resp.json()["result"]["structuredContent"]
+    assert poll_body["status"] == "OK"
+    assert poll_body["job_status"] in ("RUNNING", "SUCCEEDED")
+
+    # 3. run_autonomous_pr_task defaults to async LRO
+    pr_resp = client.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "run_autonomous_pr_task", "arguments": {"prompt": "Implement SPEC-1"}},
+        },
+    )
+    assert pr_resp.status_code == 200
+    pr_body = pr_resp.json()["result"]["structuredContent"]
+    assert pr_body["mode"] == "async"
+    assert pr_body["job_id"].startswith("prjob-")
+
+    # 4. Bounded sync deadline returns TIMEOUT_DEGRADED (never > 120s)
+    @given(raw_sec=st.integers(min_value=-50, max_value=1000))
+    def _prop_sync_timeout(raw_sec: int) -> None:
+        monkeypatch.setenv("SYNC_AGENT_TIMEOUT_SEC", str(raw_sec))
+        val = mw_mod._sync_agent_timeout_sec()
+        assert 5.0 <= val <= 120.0
+
+    _prop_sync_timeout()
+
+    monkeypatch.undo()
+    monkeypatch.setenv("AGENT_ENGINE_RESOURCE_NAME", "https://agent.example.run.app")
+    monkeypatch.setattr(mw_mod, "_mint_cloud_run_id_token", lambda _aud: "fake-id-token")
+
+    class _TimeoutClient:
+        def __init__(self, timeout):
+            self.timeout = timeout
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def post(self, *_a, **_kw):
+            raise httpx.ReadTimeout("simulated timeout")
+
+    monkeypatch.setattr(mw_mod.httpx, "AsyncClient", _TimeoutClient)
+    to_res = asyncio.run(mw_mod._invoke_agent_runtime("sdd_curator", "Draft ADR", "s1", timeout_sec=90.0))
+    assert to_res["status"] == "TIMEOUT_DEGRADED"
+    assert to_res["timeout_sec"] == 90.0
+
+    # 5. ADK context_cache_config + direct specialist routing (no multi-hop parent/sub_agents)
+    fake_adk = types.ModuleType("google.adk")
+    fake_agents = types.ModuleType("google.adk.agents")
+    fake_cc = types.ModuleType("google.adk.agents.context_cache_config")
+    fake_apps = types.ModuleType("google.adk.apps")
+    fake_app_mod = types.ModuleType("google.adk.apps.app")
+    fake_runners = types.ModuleType("google.adk.runners")
+
+    class _FakeLlmAgent:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.name = kwargs["name"]
+            self.model = kwargs["model"]
+            self.sub_agents = kwargs.get("sub_agents", [])
+
+    class _FakeContextCacheConfig:
+        def __init__(self, min_tokens, ttl_seconds, cache_intervals):
+            self.min_tokens = min_tokens
+            self.ttl_seconds = ttl_seconds
+            self.cache_intervals = cache_intervals
+
+    class _FakeApp:
+        def __init__(self, name, root_agent, context_cache_config):
+            self.name = name
+            self.root_agent = root_agent
+            self.context_cache_config = context_cache_config
+
+    class _FakeRunner:
+        def __init__(self, app=None, agent=None, app_name=None, session_service=None):
+            self.app = app
+            self.agent = agent
+
+    fake_agents.LlmAgent = _FakeLlmAgent
+    fake_cc.ContextCacheConfig = _FakeContextCacheConfig
+    fake_app_mod.App = _FakeApp
+    fake_apps.App = _FakeApp
+    fake_runners.Runner = _FakeRunner
+
+    monkeypatch.setitem(sys.modules, "google.adk", fake_adk)
+    monkeypatch.setitem(sys.modules, "google.adk.agents", fake_agents)
+    monkeypatch.setitem(sys.modules, "google.adk.agents.context_cache_config", fake_cc)
+    monkeypatch.setitem(sys.modules, "google.adk.apps", fake_apps)
+    monkeypatch.setitem(sys.modules, "google.adk.apps.app", fake_app_mod)
+    monkeypatch.setitem(sys.modules, "google.adk.runners", fake_runners)
+
+    standalone_map = adk_mod.build_adk_agent_graph(standalone_agent="security_codemender")
+    assert list(standalone_map.keys()) == ["security_codemender"]
+    assert standalone_map["security_codemender"].sub_agents == []
+
+    full_map = adk_mod.build_adk_agent_graph()
+    assert "orchestrator" in full_map and len(full_map["orchestrator"].sub_agents) >= 3
+
+    runner, cache_on = adk_mod._build_adk_runner(
+        agent=full_map["orchestrator"],
+        app_name="ai-sdlc-orchestrator",
+        session_service=object(),
+    )
+    assert cache_on is True
+    assert runner.app.name == "ai-sdlc-orchestrator"
+    assert runner.app.context_cache_config.min_tokens >= 256
+    assert runner.app.context_cache_config.ttl_seconds >= 60
+
+    # 6. Terraform monitoring.metricWriter IAM, 06_audit_jobs_lro.sql DDL, and CI 1800s timeout
+    tf_text = (toolkit_root / "terraform" / "main.tf").read_text(encoding="utf-8")
+    assert "roles/monitoring.metricWriter" in tf_text
+    assert "middleware_sa" in tf_text
+    ddl_text = (toolkit_root / "spanner" / "ddl" / "06_audit_jobs_lro.sql").read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS AuditJobs" in ddl_text
+    cb_text = (toolkit_root / "ci" / "cloudbuild.app-template.yaml").read_text(encoding="utf-8")
+    assert 'timeout: "1800s"' in cb_text

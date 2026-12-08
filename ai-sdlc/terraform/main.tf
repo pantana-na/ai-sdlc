@@ -119,6 +119,17 @@ resource "google_spanner_database_iam_member" "core_spanner_users" {
   member   = each.value
 }
 
+# Cloud Monitoring OTel metric export IAM (WAF-01 Observability: prevents 403 monitoring.timeSeries.create)
+resource "google_project_iam_member" "otel_monitoring_metric_writers" {
+  for_each = local.provision_cloud ? toset([
+    "serviceAccount:${data.google_service_account.middleware_sa[0].email}",
+    "serviceAccount:${data.google_service_account.agent_runtime_sa[0].email}",
+  ]) : toset([])
+  project = var.project_id
+  role    = "roles/monitoring.metricWriter"
+  member  = each.value
+}
+
 resource "google_spanner_database_iam_member" "persona_toolbox_spanner_users" {
   for_each = local.personas
   instance = google_spanner_instance.sdlc_graph[0].name

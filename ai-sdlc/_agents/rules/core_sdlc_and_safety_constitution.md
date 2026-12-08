@@ -23,14 +23,14 @@ description: "Lean Core AI-SDLC Constitution: enforces the 3-Phase AI-SDLC inter
 ---
 
 ## 2. Mandatory Unified MCP Tool Triggers & Graceful Degradation
-1. **Phase → Unified MCP (`/mcp`) Trigger Matrix (All 9 Tools):**
+1. **Phase → Unified MCP (`/mcp`) Trigger Matrix (All 10 Tools):**
    | Lifecycle Phase | Mandatory / Conditional MCP Tool(s) | Cloud Backend & Purpose |
    | :--- | :--- | :--- |
    | **Phase 0 (Setup / Discovery)** | `search_catalog`, `load_verified_skill` | Discover and load Cloud KMS P-256 verified toolkit skills from GCS / Registry. |
-   | **Phase 1 (Inception + Gate 1)** | `query_governing_policies`, `analyze_blast_radius`, `open_phase_gate` *(+ `run_codemender_audit` if Brownfield)* | Fetch authoritative `WAF-*`, `SAIF-*`, regulatory overlay & `ORG-*` policies, ISO GQL blast radius, baseline findings, and open `GATE_1_INCEPTION` bound to Phase 1 `payload_sha256`. |
-   | **Phase 2 (Steps 2.1–2.3 + Gate 2A)** | `propose_adr_or_spec_sync`, `run_codemender_audit`, `open_phase_gate`, `get_hitl_approval_status` | Draft/persist `PROPOSED` ADRs/SDDs via `sdd_curator`, run pre-code SAIF audit via `security_codemender`, and open/verify `GATE_2A_PRE_CODE` bound to the 10-section `SPEC-*.md` digest. |
+   | **Phase 1 (Inception + Gate 1)** | `query_governing_policies`, `analyze_blast_radius`, `open_phase_gate` *(+ `run_codemender_audit` / `get_audit_job_status` if Brownfield)* | Fetch authoritative `WAF-*`, `SAIF-*`, regulatory overlay & `ORG-*` policies, ISO GQL blast radius, baseline findings (`mode="cached"` <2s or `mode="async"` LRO), and open `GATE_1_INCEPTION` bound to Phase 1 `payload_sha256`. |
+   | **Phase 2 (Steps 2.1–2.3 + Gate 2A)** | `propose_adr_or_spec_sync`, `run_codemender_audit`, `get_audit_job_status`, `open_phase_gate`, `get_hitl_approval_status` | Draft/persist `PROPOSED` ADRs/SDDs via `sdd_curator`, run pre-code SAIF audit via `security_codemender`, and open/verify `GATE_2A_PRE_CODE` bound to the 10-section `SPEC-*.md` digest. |
    | **Phase 2 (Step 2.5 Sync + Gate 2)** | `propose_adr_or_spec_sync`, `open_phase_gate`, `get_hitl_approval_status` | Synchronize living spec deltas and open/verify `GATE_2_OPERATION` on `hitl_policy_gate` before Phase 3. |
-   | **Phase 3 (Operation + Gate 3)** | `run_codemender_audit`, `open_phase_gate`, `get_hitl_approval_status` *(+ `run_autonomous_pr_task` only on explicit user request)* | Run pre-merge SAIF/CodeMender gate, open/verify `GATE_3_PROD_DEPLOY` (enforced in Cloud Build before `prod`), and optionally delegate PR-only implementation planning to `autonomous_coder`. |
+   | **Phase 3 (Operation + Gate 3)** | `run_codemender_audit`, `get_audit_job_status`, `open_phase_gate`, `get_hitl_approval_status` *(+ `run_autonomous_pr_task` async LRO only on explicit user request)* | Run pre-merge SAIF/CodeMender gate, open/verify `GATE_3_PROD_DEPLOY` (enforced in Cloud Build before `prod`), and optionally delegate PR-only implementation planning to `autonomous_coder`. |
 2. **Deterministic Citation Gate:** Every SDD must cite the retrieved policy IDs (`WAF-*`, `SAIF-*`, `ORG-*`) and any tracked `proposal_id`.
 3. **Tier-0 (`lite`) & Outage Graceful Degradation (WAF Pillar 3):** If running Tier 0 (`lite`) or if Spanner MCP returns `UPSTREAM_UNAVAILABLE_DEGRADED`, fall back to `_agents/skills/gcp_well_architected_saif/references/fallback_policy_baseline.md` and stamp the SDD explicitly with `policy_source: "LOCAL_FALLBACK_DEGRADED"` and `as_of_timestamp`. Never silently skip WAF/SAIF compliance.
 

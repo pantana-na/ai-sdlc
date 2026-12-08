@@ -144,7 +144,7 @@ steps:
       - "-ceu"
       - |
         echo "[Spanner DDL] Applying industry-agnostic SdlcGraph DDL idempotently..."
-        for ddl in spanner/ddl/01_sdlc_graph.sql spanner/ddl/02_indexes_and_fts.sql spanner/ddl/03_fgac_roles_views.sql spanner/ddl/05_multi_branch_git_tracking.sql; do
+        for ddl in spanner/ddl/01_sdlc_graph.sql spanner/ddl/02_indexes_and_fts.sql spanner/ddl/03_fgac_roles_views.sql spanner/ddl/05_multi_branch_git_tracking.sql spanner/ddl/06_audit_jobs_lro.sql; do
           echo "  -> Applying $${ddl}"
           set +e
           DDL_OUT="$$(gcloud spanner databases ddl update "${_SPANNER_DATABASE}" \

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import re
 from pathlib import Path
 
 TOOLKIT_ROOT = Path(__file__).resolve().parents[2]
@@ -24,9 +25,17 @@ def test_terraform_enforces_zero_allusers_zero_local_exec_and_bound_dlp_model_ar
     # Model Armor MUST actively bind Cloud DLP sdp_settings
     assert "sdp_settings" in tf_main
     assert "google_data_loss_prevention_inspect_template.ai_sdlc_dlp" in tf_main
-    # Per-secret IAM (not project-level secretmanager.secretAccessor)
+    # Per-secret IAM (project-level google_project_iam_member restricted strictly to least-privilege observability)
     assert "google_secret_manager_secret_iam_member" in tf_main
-    assert "google_project_iam_member" not in tf_main
+    project_iam_roles = re.findall(
+        r'resource\s+"google_project_iam_member"[^}]+role\s*=\s*"([^"]+)"',
+        tf_main_active,
+        flags=re.DOTALL,
+    )
+    allowed_project_roles = {"roles/monitoring.metricWriter", "roles/logging.logWriter", "roles/cloudtrace.agent"}
+    assert set(project_iam_roles).issubset(allowed_project_roles), (
+        f"Disallowed project-level IAM roles in terraform/main.tf: {set(project_iam_roles) - allowed_project_roles}"
+    )
     # Materialized Agent Platform service agents wired at repo-level AR IAM
     assert "gcp-sa-aiplatform-re" in tf_main
     assert "gcp-sa-aiplatform.iam.gserviceaccount.com" in tf_main

@@ -159,6 +159,7 @@ steps:
 
   - id: "2-codemender-sast-gate"
     name: "python:3.12-slim-bookworm"
+    timeout: "1800s"
     entrypoint: "bash"
     args:
       - "-ceu"

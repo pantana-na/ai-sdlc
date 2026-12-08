@@ -506,8 +506,14 @@ def _build_thinking_config(thinking_level: str) -> Any | None:
         return None
 
 
-def build_adk_agent_graph() -> dict[str, Any]:
-    """Instantiate real `google-adk` LlmAgent instances wired to Gemini 4 & live Spanner/Toolbox tools."""
+def build_adk_agent_graph(standalone_agent: str | None = None) -> dict[str, Any]:
+    """Instantiate real `google-adk` LlmAgent instances wired to Gemini 4 & live Spanner/Toolbox tools.
+
+    When `standalone_agent` names a single specialist (`architect_graphrag`, `sdd_curator`,
+    `security_codemender`, or `autonomous_coder`), return that specialist standalone WITHOUT
+    attaching it under `orchestrator` so single-specialist MCP calls avoid unnecessary
+    multi-hop `transfer_to_agent` overhead.
+    """
     from google.adk.agents import LlmAgent
 
     t_orch = os.getenv("THINKING_LEVEL_ORCHESTRATOR", "LOW").upper()
@@ -625,6 +631,9 @@ def build_adk_agent_graph() -> dict[str, Any]:
         agents_map["autonomous_coder"] = coder_agent
         sub_agents.append(coder_agent)
 
+    if standalone_agent and standalone_agent != "orchestrator" and standalone_agent in agents_map:
+        return {standalone_agent: agents_map[standalone_agent]}
+
     orchestrator = _make_agent(
         name="orchestrator",
         model_id=roster["orchestrator"].model.model_id,
@@ -642,6 +651,45 @@ def build_adk_agent_graph() -> dict[str, Any]:
     return agents_map
 
 
+def build_context_cache_config() -> Any | None:
+    """Build ADK `ContextCacheConfig` so multi-agent transfers reuse per-agent prompt/tool caches."""
+    try:
+        from google.adk.agents.context_cache_config import ContextCacheConfig
+
+        return ContextCacheConfig(
+            min_tokens=max(256, int(os.getenv("ADK_CACHE_MIN_TOKENS", "2048"))),
+            ttl_seconds=max(60, int(os.getenv("ADK_CACHE_TTL_SECONDS", "1800"))),
+            cache_intervals=max(1, int(os.getenv("ADK_CACHE_INTERVALS", "10"))),
+        )
+    except (ImportError, ValueError, TypeError) as exc:
+        logger.debug("Skipping ADK ContextCacheConfig: %s", exc)
+        return None
+
+
+def _build_adk_runner(
+    *,
+    agent: Any,
+    app_name: str,
+    session_service: Any,
+) -> tuple[Any, bool]:
+    """Construct an ADK `Runner` wrapped in an explicit `App(..., context_cache_config=...)`."""
+    from google.adk.runners import Runner
+
+    cache_cfg = build_context_cache_config()
+    if cache_cfg is not None:
+        try:
+            try:
+                from google.adk.apps.app import App
+            except ImportError:
+                from google.adk.apps import App  # type: ignore[no-redef]
+
+            adk_app = App(name=app_name, root_agent=agent, context_cache_config=cache_cfg)
+            return Runner(app=adk_app, session_service=session_service), True
+        except (ImportError, TypeError, ValueError) as exc:
+            logger.debug("Falling back to legacy Runner(agent=...): %s", exc)
+    return Runner(agent=agent, app_name=app_name, session_service=session_service), False
+
+
 async def run_adk_turn(
     session_id: str,
     prompt: str,
@@ -656,11 +704,14 @@ async def run_adk_turn(
             "reason": in_verdict.reason,
         }
 
-    from google.adk.runners import Runner
     from google.genai import types
 
-    agents_map = build_adk_agent_graph()
-    selected_name = target_agent if target_agent in agents_map else "orchestrator"
+    requested = (target_agent or "orchestrator").strip()
+    standalone = requested if requested != "orchestrator" else None
+    agents_map = build_adk_agent_graph(standalone_agent=standalone)
+    selected_name = requested if requested in agents_map else "orchestrator"
+    if selected_name not in agents_map:
+        agents_map = build_adk_agent_graph()
     agent = agents_map[selected_name]
 
     session_service = _get_session_service()
@@ -670,7 +721,11 @@ async def run_adk_turn(
     if existing is None:
         await session_service.create_session(app_name=app_name, user_id=user_id, session_id=session_id)
 
-    runner = Runner(agent=agent, app_name=app_name, session_service=session_service)
+    runner, context_cache_enabled = _build_adk_runner(
+        agent=agent,
+        app_name=app_name,
+        session_service=session_service,
+    )
     content = types.Content(role="user", parts=[types.Part(text=in_verdict.sanitized_text)])
 
     run_kwargs: dict[str, Any] = {"user_id": user_id, "session_id": session_id, "new_message": content}
@@ -713,6 +768,8 @@ async def run_adk_turn(
             "output_guardrail": out_verdict.guardrail_source,
             "dlp_redactions": in_verdict.dlp_redactions + out_verdict.dlp_redactions,
             "proposal_id": proposal_meta.get("proposal_id"),
+            "context_cache_enabled": context_cache_enabled,
+            "direct_specialist": standalone is not None,
         },
     )
 
@@ -721,6 +778,8 @@ async def run_adk_turn(
         "session_id": session_id,
         "agent_id": selected_name,
         "model_id": str(agent.model),
+        "context_cache_enabled": context_cache_enabled,
+        "direct_specialist": standalone is not None,
         "input_guardrail": in_verdict.guardrail_source,
         "output_guardrail": out_verdict.guardrail_source,
         "response": out_verdict.sanitized_text,
