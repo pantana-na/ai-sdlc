@@ -17,9 +17,12 @@ Live production capabilities:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import logging
 import os
 import re
+import signal
 import time
 import uuid
 from typing import Any
@@ -290,7 +293,59 @@ class SingleFlightSnapshotCache:
                 raise
 
 
-app = FastAPI(title="AI-SDLC Unified MCP Facade & Polyglot Middleware", version="2.0.0")
+_AUDIT_JOB_STORE: dict[str, dict[str, Any]] = {}
+_ACTIVE_BG_TASKS: set[asyncio.Task[Any]] = set()
+_INFLIGHT_JOB_IDS: set[str] = set()
+
+
+def mark_inflight_jobs_interrupted(reason: str = "SIGTERM") -> list[str]:
+    """Mark any in-flight async `AuditJobs` rows as `INTERRUPTED_RETRY_REQUIRED` on revision shutdown."""
+    pending = sorted(_INFLIGHT_JOB_IDS)
+    _INFLIGHT_JOB_IDS.clear()
+    marked: list[str] = []
+    err_msg = f"Cloud Run revision received {reason} while async job was in flight; please retry."
+    for jid in pending:
+        try:
+            _persist_audit_job_update(
+                jid,
+                status="INTERRUPTED_RETRY_REQUIRED",
+                stage="REVISION_SHUTDOWN",
+                error=err_msg,
+            )
+            marked.append(jid)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Failed marking interrupted audit job %s: %s", jid, exc)
+    return marked
+
+
+@contextlib.asynccontextmanager
+async def _middleware_lifespan(_app: FastAPI):
+    prev_handler = None
+    try:
+        prev_handler = signal.getsignal(signal.SIGTERM)
+
+        def _on_sigterm(signum: int, frame: Any) -> None:
+            mark_inflight_jobs_interrupted(reason="SIGTERM")
+            if callable(prev_handler):
+                prev_handler(signum, frame)
+
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError):
+        prev_handler = None
+    try:
+        yield
+    finally:
+        mark_inflight_jobs_interrupted(reason="SHUTDOWN")
+        if prev_handler is not None:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_handler)
+
+
+app = FastAPI(
+    title="AI-SDLC Unified MCP Facade & Polyglot Middleware",
+    version="2.0.0",
+    lifespan=_middleware_lifespan,
+)
 snapshot_cache = SingleFlightSnapshotCache(ttl_sec=int(os.getenv("MIDDLEWARE_CACHE_TTL_SEC", "60")))
 
 
@@ -592,10 +647,6 @@ def _query_spanner_security_findings(min_severity: str = "HIGH") -> dict[str, An
     }
 
 
-_AUDIT_JOB_STORE: dict[str, dict[str, Any]] = {}
-_ACTIVE_BG_TASKS: set[asyncio.Task[Any]] = set()
-
-
 def _sync_agent_timeout_sec() -> float:
     """Hard sync MCP timeout ceiling (<= 120s, default 90s) so `/mcp` never exceeds the 180s IDE deadline."""
     raw = float(os.getenv("SYNC_AGENT_TIMEOUT_SEC", "90"))
@@ -774,6 +825,16 @@ async def _run_async_agent_job(
             result_summary=summary,
             error=None if ok else str(agent_res.get("reason") or agent_res.get("detail") or "Agent job failed"),
         )
+    except asyncio.CancelledError:
+        if job_id in _INFLIGHT_JOB_IDS:
+            _INFLIGHT_JOB_IDS.discard(job_id)
+            _persist_audit_job_update(
+                job_id,
+                status="INTERRUPTED_RETRY_REQUIRED",
+                stage="REVISION_SHUTDOWN",
+                error="Async worker cancelled during revision shutdown; please retry.",
+            )
+        raise
     except Exception as exc:
         await asyncio.to_thread(
             _persist_audit_job_update,
@@ -782,6 +843,8 @@ async def _run_async_agent_job(
             stage="ERROR",
             error=str(exc),
         )
+    finally:
+        _INFLIGHT_JOB_IDS.discard(job_id)
 
 
 async def _dispatch_async_audit_job(
@@ -814,6 +877,7 @@ async def _dispatch_async_audit_job(
         "error": None,
     }
     persisted = await asyncio.to_thread(_persist_audit_job_create, job_record)
+    _INFLIGHT_JOB_IDS.add(job_id)
     task = asyncio.create_task(
         _run_async_agent_job(
             job_id=job_id,

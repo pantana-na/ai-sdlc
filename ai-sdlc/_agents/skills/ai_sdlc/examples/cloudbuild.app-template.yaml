@@ -58,6 +58,8 @@ substitutions:
   _ENABLE_AGENT_RUNTIME: "false"
   _ENFORCE_CVE_SCAN: "true"
 
+timeout: "2400s"
+
 options:
   requestedVerifyOption: VERIFIED
   logging: CLOUD_LOGGING_ONLY

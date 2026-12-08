@@ -473,7 +473,8 @@ resource "google_cloud_run_v2_service" "unified_mcp_middleware" {
   template {
     service_account = data.google_service_account.middleware_sa[0].email
     scaling {
-      min_instance_count = var.cloud_run_min_instances
+      # Keep >= 1 warm instance with always-allocated CPU so 15-30 min async LRO jobs never scale to zero or throttle.
+      min_instance_count = max(1, var.cloud_run_min_instances)
       max_instance_count = var.cloud_run_max_instances
     }
     containers {
@@ -483,6 +484,7 @@ resource "google_cloud_run_v2_service" "unified_mcp_middleware" {
           cpu    = tostring(var.cloud_run_cpu)
           memory = var.cloud_run_memory
         }
+        cpu_idle          = false
         startup_cpu_boost = true
       }
       env {

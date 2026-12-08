@@ -1241,68 +1241,67 @@ def test_async_lro_audit_jobs_sync_timeout_adk_context_cache_and_monitoring_iam(
         lambda sev: {"status": "OK", "min_severity": sev, "count": 0, "findings": []},
     )
 
-    client = TestClient(mw_mod.app)
     headers = {"Authorization": "Bearer verified-oidc-test-token-12345"}
+    with TestClient(mw_mod.app) as client:
+        fast_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_codemender_audit", "arguments": {}}},
+        )
+        assert fast_resp.status_code == 200
+        fast_body = fast_resp.json()["result"]["structuredContent"]
+        assert fast_body["mode"] == "cached"
+        assert fast_body["status"] == "OK"
+        assert "as_of_timestamp" in fast_body
+        assert called_agent == []
 
-    fast_resp = client.post(
-        "/mcp",
-        headers=headers,
-        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run_codemender_audit", "arguments": {}}},
-    )
-    assert fast_resp.status_code == 200
-    fast_body = fast_resp.json()["result"]["structuredContent"]
-    assert fast_body["mode"] == "cached"
-    assert fast_body["status"] == "OK"
-    assert "as_of_timestamp" in fast_body
-    assert called_agent == []
-
-    # 2. Async LRO run_codemender_audit (mode='async') returns job_id immediately and completes via get_audit_job_status
-    async_resp = client.post(
-        "/mcp",
-        headers=headers,
-        json={
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "run_codemender_audit",
-                "arguments": {"mode": "async", "repo": "org/app", "commit_sha": "abc1234"},
+        # 2. Async LRO run_codemender_audit (mode='async') returns job_id immediately and completes via get_audit_job_status
+        async_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_codemender_audit",
+                    "arguments": {"mode": "async", "repo": "org/app", "commit_sha": "abc1234"},
+                },
             },
-        },
-    )
-    assert async_resp.status_code == 200
-    async_body = async_resp.json()["result"]["structuredContent"]
-    assert async_body["mode"] == "async"
-    assert async_body["status"] == "RUNNING"
-    assert async_body["poll_tool"] == "get_audit_job_status"
-    job_id = async_body["job_id"]
-    assert job_id.startswith("audit-")
+        )
+        assert async_resp.status_code == 200
+        async_body = async_resp.json()["result"]["structuredContent"]
+        assert async_body["mode"] == "async"
+        assert async_body["status"] == "RUNNING"
+        assert async_body["poll_tool"] == "get_audit_job_status"
+        job_id = async_body["job_id"]
+        assert job_id.startswith("audit-")
 
-    poll_resp = client.post(
-        "/mcp",
-        headers=headers,
-        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_audit_job_status", "arguments": {"job_id": job_id}}},
-    )
-    assert poll_resp.status_code == 200
-    poll_body = poll_resp.json()["result"]["structuredContent"]
-    assert poll_body["status"] == "OK"
-    assert poll_body["job_status"] in ("RUNNING", "SUCCEEDED")
+        poll_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_audit_job_status", "arguments": {"job_id": job_id}}},
+        )
+        assert poll_resp.status_code == 200
+        poll_body = poll_resp.json()["result"]["structuredContent"]
+        assert poll_body["status"] == "OK"
+        assert poll_body["job_status"] in ("RUNNING", "SUCCEEDED")
 
-    # 3. run_autonomous_pr_task defaults to async LRO
-    pr_resp = client.post(
-        "/mcp",
-        headers=headers,
-        json={
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {"name": "run_autonomous_pr_task", "arguments": {"prompt": "Implement SPEC-1"}},
-        },
-    )
-    assert pr_resp.status_code == 200
-    pr_body = pr_resp.json()["result"]["structuredContent"]
-    assert pr_body["mode"] == "async"
-    assert pr_body["job_id"].startswith("prjob-")
+        # 3. run_autonomous_pr_task defaults to async LRO
+        pr_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "run_autonomous_pr_task", "arguments": {"prompt": "Implement SPEC-1"}},
+            },
+        )
+        assert pr_resp.status_code == 200
+        pr_body = pr_resp.json()["result"]["structuredContent"]
+        assert pr_body["mode"] == "async"
+        assert pr_body["job_id"].startswith("prjob-")
 
     # 4. Bounded sync deadline returns TIMEOUT_DEGRADED (never > 120s)
     @given(raw_sec=st.integers(min_value=-50, max_value=1000))
@@ -1397,11 +1396,36 @@ def test_async_lro_audit_jobs_sync_timeout_adk_context_cache_and_monitoring_iam(
     assert runner.app.context_cache_config.min_tokens >= 256
     assert runner.app.context_cache_config.ttl_seconds >= 60
 
-    # 6. Terraform monitoring.metricWriter IAM, 06_audit_jobs_lro.sql DDL, and CI 1800s timeout
+    # 6. Terraform monitoring.metricWriter IAM + min_instance>=1/cpu_idle=false, 06 DDL, CI 2400s/1800s timeouts & SIGTERM handler
+    import yaml
+
     tf_text = (toolkit_root / "terraform" / "main.tf").read_text(encoding="utf-8")
     assert "roles/monitoring.metricWriter" in tf_text
     assert "middleware_sa" in tf_text
+    assert "min_instance_count = max(1, var.cloud_run_min_instances)" in tf_text
+    assert "cpu_idle          = false" in tf_text
+
     ddl_text = (toolkit_root / "spanner" / "ddl" / "06_audit_jobs_lro.sql").read_text(encoding="utf-8")
     assert "CREATE TABLE IF NOT EXISTS AuditJobs" in ddl_text
+
     cb_text = (toolkit_root / "ci" / "cloudbuild.app-template.yaml").read_text(encoding="utf-8")
+    cb_doc = yaml.safe_load(cb_text)
+    assert cb_doc["timeout"] == "2400s"
     assert 'timeout: "1800s"' in cb_text
+
+    # 7. SIGTERM handler marks in-flight AuditJobs as INTERRUPTED_RETRY_REQUIRED
+    monkeypatch.delenv("SPANNER_INSTANCE", raising=False)
+    mw_mod._AUDIT_JOB_STORE["audit-inflight-1"] = {
+        "job_id": "audit-inflight-1",
+        "job_type": "CODEMENDER_AUDIT",
+        "status": "RUNNING",
+        "stage": "EXECUTING_AGENT_RUNTIME",
+    }
+    mw_mod._INFLIGHT_JOB_IDS.add("audit-inflight-1")
+    marked = mw_mod.mark_inflight_jobs_interrupted(reason="SIGTERM")
+    assert marked == ["audit-inflight-1"]
+    assert mw_mod._INFLIGHT_JOB_IDS == set()
+    looked_up = mw_mod._lookup_audit_job("audit-inflight-1")
+    assert looked_up["job_status"] == "INTERRUPTED_RETRY_REQUIRED"
+    assert looked_up["stage"] == "REVISION_SHUTDOWN"
+    assert "SIGTERM" in (looked_up["error"] or "")
