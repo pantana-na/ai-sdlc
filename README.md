@@ -226,7 +226,7 @@ git pull && ./scripts/wire-ide.sh --scope user --ide all --mcp-url "https://<YOU
 ```bash
 cd ai-sdlc
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/pytest -v                                                                  # 68 Unit + Hypothesis PBT tests
+.venv/bin/pytest -v                                                                  # 70 Unit + Hypothesis PBT tests
 .venv/bin/ruff check scripts/ spanner/ services/ agents/ sandboxes/ distribution/ evals/ tests/  # Lint + Bandit S-rules
 ./scripts/verify_zero_residual.sh --env nonprod --dry-run                            # Zero-residual teardown audit
 ```

@@ -1,46 +1,147 @@
 # =============================================================================
-# Customer Application Repo CI/CD Template (`ci/cloudbuild.app-template.yaml`)
+# Canonical Customer Application Repo CI/CD Template (`ci/cloudbuild.app-template.yaml`)
 # Drop into any customer GitHub or GitLab repo as `cloudbuild.yaml` and wire
-# via Cloud Build 2nd Gen Connections.
+# via Cloud Build 2nd Gen Triggers (PR Trigger with `_DRY_RUN_PR=true`, and
+# `main` Merge Trigger with `_DRY_RUN_PR=false`).
 #
-# Zero Spanner IAM needed in customer app repos!
-#   - Step 1: SDD structural gate + Unit & Property-Based Tests
-#   - Step 2: CodeMender SAST gate (or Ruff Bandit / Semgrep / Trivy fallback)
-#   - Step 2b: Tamper-evident HITL Gate SHA-256 verification (mandatory on prod)
-#   - Step 3: Post-merge `POST /v1/specs/sync` to Unified MCP Middleware (OIDC)
+# Build Context Hygiene (`.gcloudignore` vs `.dockerignore`):
+#   - Keep `specs/` and `docs/` OUT of `.gcloudignore` so Cloud Build can verify
+#     HITL SHA-256 hashes and run `POST /v1/specs/sync`.
+#   - Keep `specs/`, `docs/`, `.venv/`, `node_modules/`, `.hypothesis/`,
+#     `**/__pycache__/`, and `*.egg-info/` IN `.dockerignore` to keep container
+#     images minimal.
+#
+# Full End-to-End Stages (Zero Spanner IAM needed in customer app repos!):
+#   - Step 1:  SDD gate + Python static quality (`ruff`, `mypy`) + Unit & Hypothesis PBT (`pytest`)
+#   - Step 1b: Frontend typecheck + Vitest Unit & `fast-check` PBT + production build (auto-detected)
+#   - Step 1c: AI Agent evaluation gate (`evals/run_eval.py` / `agents-cli eval run`)
+#   - Step 2:  CodeMender SAST (`cm find`, 0 High/Critical) with static SAST fallback
+#   - Step 3:  Container build, digest-pinned Artifact Registry push & CVE vulnerability scan
+#   - Step 4:  Cryptographic Externalized HITL Gate SHA-256 verification (`--verify-hitl-gate`)
+#   - Step 5:  IaC / Cloud Run deploy (+ `agents-cli deploy` when `_ENABLE_AGENT_RUNTIME=true`)
+#   - Step 6:  Post-deploy live `/health` & `/healthz` smoke test with automatic traffic rollback
+#   - Step 7:  Speed-1 Post-merge OIDC `POST /v1/specs/sync` to Unified MCP Middleware
 # =============================================================================
 
 substitutions:
   _ENVIRONMENT: "nonprod"
+  _DRY_RUN_PR: "false"          # Set "true" on PR trigger (runs Stages 1-2 + evals only; zero deploy/sync)
   _GCP_PROJECT: "customer-project-nonprod"
   _GCP_REGION: "asia-southeast1"
   _AI_REGION: "asia-southeast1"
+  _AR_REPO: "app-containers"
+  _SERVICE_NAME: "customer-app-service"
+  _WORKLOAD_TYPE: "hybrid"      # "regular" | "ai_agent" | "hybrid"
   _TOOLKIT_PROFILE: "standard"
   _MIDDLEWARE_URL: "https://ai-sdlc-mcp-middleware.run.app"
   _HITL_GATE_URL: "https://ai-sdlc-hitl-gate.run.app"
-  _HITL_PROPOSAL_ID: ""        # Required on prod (GATE_3_PROD_DEPLOY); optional on nonprod
+  _HITL_PROPOSAL_ID: ""         # Mandatory on prod (GATE_3_PROD_DEPLOY); recommended on nonprod (GATE_2_OPERATION)
   _REPO_SLUG: "org/customer-app-service"
-  _MERGED_BRANCH: ""           # Optional feature branch name to prune post-merge on main
-  _INCLUDE_DOCS: "true"        # Also index docs/*architecture*.md and docs/codemender-*.md
-  _SERVICE_NAME: "customer-app-service"
-  _ENABLE_CODEMENDER: "false"  # Set true once target GCP project is allowlisted for codemender-preview
+  _MERGED_BRANCH: ""            # Optional feature branch name to prune post-merge on main
+  _INCLUDE_DOCS: "true"         # Also index docs/*architecture*.md and docs/codemender-*.md
+  _ENABLE_CODEMENDER: "false"   # Set "true" once target GCP project is allowlisted for codemender-preview
+  _ENABLE_AGENT_RUNTIME: "false"
+  _ENFORCE_CVE_SCAN: "true"
 
 options:
   requestedVerifyOption: VERIFIED
+  logging: CLOUD_LOGGING_ONLY
   substitutionOption: ALLOW_LOOSE
-  defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET
 
 steps:
-  - id: "1-sdd-gate-unit-and-pbt"
+  - id: "1-python-lint-unit-and-pbt"
     name: "python:3.12-slim-bookworm"
     entrypoint: "bash"
     args:
       - "-ceu"
       - |
-        python3 _agents/skills/ai_sdlc/scripts/validate_sdlc_gate.py --phase execution
-        pytest -v
+        mkdir -p artifacts
+        if [[ -f "_agents/skills/ai_sdlc/scripts/validate_sdlc_gate.py" ]]; then
+          python3 _agents/skills/ai_sdlc/scripts/validate_sdlc_gate.py --phase execution --strict
+        fi
+        if [[ -f "pyproject.toml" || -f "requirements.txt" ]]; then
+          pip install --no-cache-dir --quiet ruff==0.17.6 mypy pytest hypothesis
+          if [[ -f "pyproject.toml" ]]; then
+            pip install --no-cache-dir --quiet -e ".[dev]" 2>/dev/null || pip install --no-cache-dir --quiet -e .
+          elif [[ -f "requirements.txt" ]]; then
+            pip install --no-cache-dir --quiet -r requirements.txt
+          fi
+          PY_DIRS=""
+          for d in backend app server src agents evals tests; do
+            [[ -d "$${d}" ]] && PY_DIRS="$${PY_DIRS} $${d}"
+          done
+          if [[ -n "$${PY_DIRS}" ]]; then
+            ruff check $${PY_DIRS}
+          fi
+          MYPY_DIRS=""
+          for d in backend app server src agents evals; do
+            [[ -d "$${d}" ]] && MYPY_DIRS="$${MYPY_DIRS} $${d}"
+          done
+          if [[ -n "$${MYPY_DIRS}" ]]; then
+            mypy --ignore-missing-imports $${MYPY_DIRS}
+          fi
+          pytest -v --junitxml=artifacts/pytest.xml
+        else
+          echo "[INFO] No Python project manifest detected; skipping Python test stage."
+        fi
 
-  - id: "2-codemender-pr-sast-gate"
+  - id: "1b-frontend-tests-and-build"
+    name: "node:20-slim"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        FE_DIR=""
+        if [[ -f "package.json" ]]; then
+          FE_DIR="."
+        elif [[ -f "frontend/package.json" ]]; then
+          FE_DIR="frontend"
+        fi
+        if [[ -z "$${FE_DIR}" ]]; then
+          echo "[INFO] No frontend package.json detected; skipping frontend stage."
+          exit 0
+        fi
+        cd "$${FE_DIR}"
+        npm ci --no-audit --no-fund
+        if node -e "const s=require('./package.json').scripts||{}; process.exit(s.typecheck?0:1)"; then
+          npm run typecheck
+        fi
+        if node -e "const s=require('./package.json').scripts||{}; process.exit(s.test?0:1)"; then
+          npm run test -- --run 2>/dev/null || npm run test
+        else
+          echo "[FAIL] Frontend package.json must define a 'test' script (Vitest + fast-check PBT)." >&2
+          exit 1
+        fi
+        if node -e "const s=require('./package.json').scripts||{}; process.exit(s.build?0:1)"; then
+          npm run build
+        fi
+
+  - id: "1c-agent-eval-gate"
+    name: "python:3.12-slim-bookworm"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        if [[ "${_WORKLOAD_TYPE}" == "regular" ]]; then
+          echo "[INFO] Workload Type is regular; skipping AI Agent evaluation gate."
+          exit 0
+        fi
+        mkdir -p artifacts
+        if [[ -f "evals/run_eval.py" ]]; then
+          if [[ -f "pyproject.toml" ]]; then
+            pip install --no-cache-dir --quiet -e ".[dev]" 2>/dev/null || pip install --no-cache-dir --quiet -e .
+          elif [[ -f "requirements.txt" ]]; then
+            pip install --no-cache-dir --quiet -r requirements.txt
+          fi
+          python3 evals/run_eval.py
+        elif [[ "${_ENABLE_AGENT_RUNTIME}" == "true" ]] && command -v agents-cli >/dev/null 2>&1; then
+          agents-cli eval run --min-precision 0.95 --min-groundedness 1.000
+        else
+          echo "[FAIL] AI Agent / Hybrid repo is missing evals/run_eval.py (or agents-cli eval runner)." >&2
+          exit 1
+        fi
+
+  - id: "2-codemender-sast-gate"
     name: "python:3.12-slim-bookworm"
     entrypoint: "bash"
     args:
@@ -70,7 +171,7 @@ steps:
           echo "SAST_MODE=FALLBACK_STATIC"
           if find . -maxdepth 4 -name "*.py" -not -path "./.venv/*" | grep -q .; then
             pip install --no-cache-dir --quiet ruff==0.17.6
-            ruff check --select S --exclude ".venv,tests" .
+            ruff check --select S --exclude ".venv,tests,evals" .
           fi
           if command -v semgrep >/dev/null 2>&1; then
             semgrep --config auto --severity ERROR --error .
@@ -80,12 +181,51 @@ steps:
           fi
         fi
 
-  - id: "2b-verify-hitl-gate-sha256"
+  - id: "3-build-push-and-cve-scan"
     name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
     entrypoint: "bash"
     args:
       - "-ceu"
       - |
+        if [[ "${_DRY_RUN_PR}" == "true" ]]; then
+          echo "[INFO] PR dry-run mode (_DRY_RUN_PR=true); skipping image push & deploy."
+          exit 0
+        fi
+        if [[ ! -f "Dockerfile" ]]; then
+          echo "[INFO] No Dockerfile at repo root; skipping container build."
+          exit 0
+        fi
+        IMAGE_BASE="${_GCP_REGION}-docker.pkg.dev/${_GCP_PROJECT}/${_AR_REPO}/${_SERVICE_NAME}"
+        IMAGE_TAG="$${IMAGE_BASE}:${SHORT_SHA:-latest}"
+        gcloud auth configure-docker "${_GCP_REGION}-docker.pkg.dev" --quiet
+        docker build -t "$${IMAGE_TAG}" .
+        docker push "$${IMAGE_TAG}"
+        DIGEST="$$(gcloud artifacts docker images describe "$${IMAGE_TAG}" --format='value(image_summary.digest)')"
+        IMAGE_PINNED="$${IMAGE_BASE}@$${DIGEST}"
+        echo "$${IMAGE_PINNED}" > /workspace/.built_image_uri
+        echo "[OK] Built & pushed digest-pinned image: $${IMAGE_PINNED}"
+
+        if [[ "${_ENFORCE_CVE_SCAN}" == "true" ]]; then
+          echo "[CVE Scan] Checking Artifact Analysis vulnerabilities for $${IMAGE_PINNED}..."
+          CRIT_COUNT="$$(gcloud artifacts docker images list-vulnerabilities "$${IMAGE_PINNED}" \
+            --format='value(vulnerability.effectiveSeverity)' 2>/dev/null | grep -Ec '^(CRITICAL|HIGH)$$' || true)"
+          echo "[CVE Scan] HIGH/CRITICAL findings: $${CRIT_COUNT}"
+          if [[ "$${CRIT_COUNT}" -gt 0 && "${_ENVIRONMENT}" == "prod" ]]; then
+            echo "[FAIL] Blocking prod promotion: $${CRIT_COUNT} HIGH/CRITICAL CVEs found in $${IMAGE_PINNED}." >&2
+            exit 1
+          fi
+        fi
+
+  - id: "4-verify-hitl-gate-sha256"
+    name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        if [[ "${_DRY_RUN_PR}" == "true" ]]; then
+          echo "[INFO] PR dry-run mode (_DRY_RUN_PR=true); skipping deployment HITL gate."
+          exit 0
+        fi
         GATE_STAGE="GATE_2_OPERATION"
         if [[ "${_ENVIRONMENT}" == "prod" ]]; then
           GATE_STAGE="GATE_3_PROD_DEPLOY"
@@ -96,7 +236,7 @@ steps:
         fi
 
         if [[ -n "${_HITL_PROPOSAL_ID}" ]]; then
-          echo "[HITL Gate] Verifying tamper-evident payload_sha256 for ${_HITL_PROPOSAL_ID} ($${GATE_STAGE})..."
+          echo "[HITL Gate] Cryptographically verifying ${_HITL_PROPOSAL_ID} ($${GATE_STAGE})..."
           HITL_IAP_AUD="$$(curl -sS -D - -o /dev/null "${_HITL_GATE_URL}/health" | sed -n 's/.*client_id=\([^&[:space:]]*\).*/\1/p' | head -n 1 || true)"
           HITL_AUD="$${HITL_IAP_AUD:-${_HITL_GATE_URL}}"
           HITL_TOKEN="$$(gcloud auth print-identity-token --audiences="$${HITL_AUD}" 2>/dev/null || gcloud auth print-identity-token)"
@@ -109,12 +249,79 @@ steps:
           echo "[INFO] Skipping external HITL check in nonprod (_HITL_PROPOSAL_ID not set)."
         fi
 
-  - id: "3-post-merge-spanner-graph-sync"
+  - id: "5-deploy-iac-and-runtimes"
     name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
     entrypoint: "bash"
     args:
       - "-ceu"
       - |
+        if [[ "${_DRY_RUN_PR}" == "true" ]]; then
+          echo "[INFO] PR dry-run mode (_DRY_RUN_PR=true); skipping deployment."
+          exit 0
+        fi
+        if [[ ! -f "/workspace/.built_image_uri" ]]; then
+          echo "[INFO] No built container image recorded; skipping Cloud Run deploy."
+          exit 0
+        fi
+        IMAGE_PINNED="$$(cat /workspace/.built_image_uri)"
+        PREV_REV="$$(gcloud run services describe "${_SERVICE_NAME}" \
+          --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" \
+          --format='value(status.latestReadyRevisionName)' 2>/dev/null || true)"
+        echo "$${PREV_REV}" > /workspace/.previous_cloud_run_rev
+
+        gcloud run deploy "${_SERVICE_NAME}" \
+          --project="${_GCP_PROJECT}" \
+          --region="${_GCP_REGION}" \
+          --image="$${IMAGE_PINNED}" \
+          --no-allow-unauthenticated \
+          --quiet
+
+        if [[ "${_ENABLE_AGENT_RUNTIME}" == "true" ]] && command -v agents-cli >/dev/null 2>&1; then
+          agents-cli deploy --deployment-target agent_runtime
+        fi
+
+  - id: "6-post-deploy-smoke-and-rollback"
+    name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        if [[ "${_DRY_RUN_PR}" == "true" || ! -f "/workspace/.built_image_uri" ]]; then
+          echo "[INFO] No Cloud Run deployment occurred; skipping live smoke test."
+          exit 0
+        fi
+        SVC_URL="$$(gcloud run services describe "${_SERVICE_NAME}" \
+          --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" \
+          --format='value(status.url)')"
+        ID_TOKEN="$$(gcloud auth print-identity-token --audiences="$${SVC_URL}" 2>/dev/null || gcloud auth print-identity-token)"
+        set +e
+        HTTP_CODE="$$(curl -sS -o /tmp/smoke_body -w '%{http_code}' -H "Authorization: Bearer $${ID_TOKEN}" "$${SVC_URL}/healthz")"
+        if [[ "$${HTTP_CODE}" != "200" ]]; then
+          HTTP_CODE="$$(curl -sS -o /tmp/smoke_body -w '%{http_code}' -H "Authorization: Bearer $${ID_TOKEN}" "$${SVC_URL}/health")"
+        fi
+        set -e
+        if [[ "$${HTTP_CODE}" != "200" ]]; then
+          echo "[FAIL] Live smoke check failed (HTTP $${HTTP_CODE}); rolling back traffic..." >&2
+          PREV_REV="$$(cat /workspace/.previous_cloud_run_rev 2>/dev/null || true)"
+          if [[ -n "$${PREV_REV}" ]]; then
+            gcloud run services update-traffic "${_SERVICE_NAME}" \
+              --project="${_GCP_PROJECT}" --region="${_GCP_REGION}" \
+              --to-revisions="$${PREV_REV}=100" --quiet
+          fi
+          exit 1
+        fi
+        echo "[OK] Live smoke check passed (HTTP 200): $$(cat /tmp/smoke_body)"
+
+  - id: "7-post-merge-spanner-graph-sync"
+    name: "gcr.io/google.com/cloudsdktool/google-cloud-cli:slim"
+    entrypoint: "bash"
+    args:
+      - "-ceu"
+      - |
+        if [[ "${_DRY_RUN_PR}" == "true" ]]; then
+          echo "[INFO] PR dry-run mode (_DRY_RUN_PR=true); skipping authoritative Spanner spec sync."
+          exit 0
+        fi
         echo "[Spanner Sync] Posting specs/{discovery,baseline,features,plan}/*.md to ${_MIDDLEWARE_URL}/v1/specs/sync (Zero Spanner IAM in app repo)..."
         if [[ ! -d "specs" ]]; then
           echo "[INFO] No specs/ directory found; skipping sync."

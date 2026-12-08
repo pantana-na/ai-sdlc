@@ -935,3 +935,168 @@ def test_hitl_approval_promotes_adr_status_and_specs_sync_reports_depends_on_and
     counts = sync_resp.json()["counts"]
     assert counts["ServiceDependsOnService"] == 1
     assert counts["AdrGovernsApi"] == 1
+
+
+def test_policy_guard_blocks_cloudbuild_tag_bypass_and_allows_config(tmp_path: Path) -> None:
+    from distribution.hooks.policy_guard import evaluate_pre_tool_use
+
+    repo_with_cb = tmp_path / "app-with-ci"
+    repo_with_cb.mkdir()
+    (repo_with_cb / "cloudbuild.yaml").write_text("steps: []\n", encoding="utf-8")
+
+    repo_no_cb = tmp_path / "app-no-ci"
+    repo_no_cb.mkdir()
+
+    # 1. Bypass with --tag when cloudbuild.yaml exists -> DENY
+    deny_cwd = evaluate_pre_tool_use(
+        {
+            "cwd": str(repo_with_cb),
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "gcloud builds submit --tag asia-southeast1-docker.pkg.dev/p/r/app:v1 ."},
+            },
+        }
+    )
+    assert deny_cwd["decision"] == "deny"
+    assert "--config=cloudbuild.yaml" in deny_cwd["reason"]
+
+    # 2. Bypass via `cd <repo> && gcloud builds submit --tag ...` -> DENY
+    deny_cd = evaluate_pre_tool_use(
+        {
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": f"cd {repo_with_cb} && gcloud builds submit --tag gcr.io/p/app:v1 ."},
+            },
+        }
+    )
+    assert deny_cd["decision"] == "deny"
+
+    # 3. Proper --config=cloudbuild.yaml invocation -> ALLOW
+    allow_cfg = evaluate_pre_tool_use(
+        {
+            "cwd": str(repo_with_cb),
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "gcloud builds submit --config=cloudbuild.yaml ."},
+            },
+        }
+    )
+    assert allow_cfg["decision"] == "allow"
+
+    # 4. Repo without cloudbuild.yaml -> ALLOW
+    allow_no_cb = evaluate_pre_tool_use(
+        {
+            "cwd": str(repo_no_cb),
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "gcloud builds submit --tag gcr.io/p/app:v1 ."},
+            },
+        }
+    )
+    assert allow_no_cb["decision"] == "allow"
+
+
+def test_validate_sdlc_gate_mechanical_tests_pbt_evals_cloudbuild_and_junit_pbt(tmp_path: Path) -> None:
+    import importlib.util
+
+    from hypothesis import given
+    from hypothesis import strategies as st
+
+    gate_script = (
+        Path(__file__).resolve().parents[2]
+        / "_agents"
+        / "skills"
+        / "ai_sdlc"
+        / "scripts"
+        / "validate_sdlc_gate.py"
+    )
+    spec = importlib.util.spec_from_file_location("validate_sdlc_gate_mod", gate_script)
+    assert spec and spec.loader
+    gate_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate_mod)
+
+    # Scaffold minimal repo with valid SDD prose ONLY (zero actual test/PBT/eval files)
+    (tmp_path / "specs" / "features").mkdir(parents=True)
+    (tmp_path / "specs" / "plan").mkdir(parents=True)
+    sdd_text = (
+        "# Enterprise Solution Design\n\n"
+        "## Document Control\n| Field | Value |\n| --- | --- |\n"
+        "| Workload Type | `Hybrid` |\n| Status | `Approved` |\n| Date | `2026-12-08` |\n\n"
+        "## 1. Executive Summary\nSummary.\n"
+        "## 2. System Architecture\nWell-Architected sustainability & Cloud Run + Agent Engine.\n"
+        "## 3. Security, Privacy\nSAIF 2.0 Model Armor + Direct IAP.\n"
+        "## 4. Resiliency, Reliability\nCircuit breakers.\n"
+        "## 5. Observability\nOpenTelemetry.\n"
+        "## 6. Performance Optimization\nCaching.\n"
+        "## 7. Architectural Decision Records\nADR-001.\n"
+        "## 8. Failure Mode\nFMEA.\n"
+        "## 9. Step-by-Step Implementation Plan\nIncludes Unit Tests and Property-Based Tests (PBT).\n"
+        "## 10. Plan Progress Tracking\nTracked.\n"
+    )
+    (tmp_path / "specs" / "features" / "SPEC-20261208-APP.md").write_text(sdd_text, encoding="utf-8")
+    (tmp_path / "specs" / "plan" / "PROGRESS_REPORT_20261208.md").write_text("# Progress\nDone.\n", encoding="utf-8")
+
+    # 1. With --require-test-evidence, SDD prose alone MUST FAIL
+    res_no_tests = gate_mod.validate_execution(tmp_path, require_test_evidence=True)
+    assert res_no_tests["status"] == "MISSING_OR_FAILING_TEST_EVIDENCE"
+    inv = res_no_tests["checks"]["mechanical_test_and_eval_audit"]
+    assert inv["has_unit_tests"] is False
+    assert inv["has_pbt"] is False
+    assert inv["has_evals"] is False
+
+    # 2. Add real unit+PBT test file, eval runner, and passing JUnit XML -> PASS + bound into GATE_2_OPERATION hash
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_core.py").write_text(
+        "from hypothesis import given, strategies as st\n\n"
+        "@given(st.integers())\ndef test_id(x: int) -> None:\n    assert x == x\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "evals").mkdir()
+    (tmp_path / "evals" / "run_eval.py").write_text("print('ok')\n", encoding="utf-8")
+    (tmp_path / "artifacts").mkdir()
+    junit_path = tmp_path / "artifacts" / "pytest-junit.xml"
+    junit_path.write_text('<testsuite tests="5" failures="0" errors="0" skipped="0"></testsuite>\n', encoding="utf-8")
+
+    res_with_tests = gate_mod.validate_execution(tmp_path, require_test_evidence=True)
+    assert res_with_tests["status"] == "PASSED"
+    assert res_with_tests["checks"]["mechanical_test_and_eval_audit"]["has_passing_evidence"] is True
+
+    h1 = gate_mod.compute_gate_payload_sha256(tmp_path, "GATE_2_OPERATION")
+    assert "artifacts/pytest-junit.xml" in h1["artifact_paths"]
+    junit_path.write_text('<testsuite tests="6" failures="0" errors="0" skipped="0"></testsuite>\n', encoding="utf-8")
+    h2 = gate_mod.compute_gate_payload_sha256(tmp_path, "GATE_2_OPERATION")
+    assert h1["payload_sha256"] != h2["payload_sha256"]
+
+    # 3. Stubbed cloudbuild.yaml fails audit; canonical cloudbuild.app-template.yaml passes with 0 errors
+    (tmp_path / "cloudbuild.yaml").write_text(
+        "options:\n  logging: LEGACY\nsteps:\n"
+        "  - id: hitl-check\n    name: bash\n    args: ['-c', 'test -n \"${_HITL_PROPOSAL_ID}\"']\n"
+        "  - id: sync-specs\n    name: bash\n    args: ['-c', 'echo syncing specs']\n",
+        encoding="utf-8",
+    )
+    bad_cb = gate_mod.audit_cloudbuild_yaml(tmp_path, workload_type="hybrid")
+    assert bad_cb["valid"] is False
+    assert len(bad_cb["errors"]) >= 5
+
+    canonical_tpl = Path(__file__).resolve().parents[2] / "ci" / "cloudbuild.app-template.yaml"
+    (tmp_path / "cloudbuild.yaml").write_text(canonical_tpl.read_text(encoding="utf-8"), encoding="utf-8")
+    good_cb = gate_mod.audit_cloudbuild_yaml(tmp_path, workload_type="hybrid")
+    assert good_cb["valid"] is True, f"Canonical template failed audit: {good_cb['errors']}"
+
+    # 4. Hypothesis PBT: JUnit XML parser passes iff tests > 0 and failures == 0 and errors == 0
+    @given(
+        tests=st.integers(min_value=0, max_value=200),
+        failures=st.integers(min_value=0, max_value=20),
+        errors=st.integers(min_value=0, max_value=20),
+    )
+    def _prop_junit(tests: int, failures: int, errors: int) -> None:
+        rp = tmp_path / "artifacts" / "pbt-junit.xml"
+        rp.write_text(
+            f'<testsuite tests="{tests}" failures="{failures}" errors="{errors}" skipped="0"></testsuite>',
+            encoding="utf-8",
+        )
+        parsed = gate_mod._parse_test_evidence_report(rp)
+        expected = tests > 0 and failures == 0 and errors == 0
+        assert parsed["valid_pass"] is expected
+
+    _prop_junit()

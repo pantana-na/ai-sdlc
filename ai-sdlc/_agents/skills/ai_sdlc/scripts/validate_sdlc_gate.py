@@ -30,8 +30,9 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 
 REQUIRED_SDD_SECTIONS = [
@@ -179,10 +180,14 @@ def collect_gate_artifacts(repo_root: Path, gate_stage: str) -> List[Path]:
     elif stage == "GATE_2_OPERATION":
         _add_glob(specs_dir / "features", "*.md")
         _add_glob(specs_dir / "plan", "*.md")
+        _add_glob(repo_root / "artifacts", "*.xml")
+        _add_glob(repo_root / "artifacts", "*.json")
     elif stage == "GATE_3_PROD_DEPLOY":
         _add_glob(specs_dir / "features", "*.md")
         _add_glob(specs_dir / "plan", "*.md")
         _add_glob(docs_dir, "codemender-*.md")
+        _add_glob(repo_root / "artifacts", "*.xml")
+        _add_glob(repo_root / "artifacts", "*.json")
     else:
         raise ValueError(f"Unsupported gate_stage '{gate_stage}'. Valid: {VALID_HITL_GATES}")
 
@@ -265,21 +270,21 @@ def verify_external_hitl_gate(
                 if m:
                     is_iap = True
                     iap_aud = m.group(1)
-        except Exception:
-            pass
+        except (urllib.error.URLError, OSError, ValueError):
+            is_iap = False
 
     if not token and resolved_url.startswith("https://"):
         gcloud_bin = shutil.which("gcloud")
         if gcloud_bin:
             target_aud = iap_aud or resolved_url
-            proc = subprocess.run(
+            proc = subprocess.run(  # noqa: S603
                 [gcloud_bin, "auth", "print-identity-token", f"--audiences={target_aud}"],
                 capture_output=True,
                 text=True,
                 timeout=20,
             )
             if proc.returncode != 0 or not proc.stdout.strip():
-                proc = subprocess.run(
+                proc = subprocess.run(  # noqa: S603
                     [gcloud_bin, "auth", "print-identity-token"],
                     capture_output=True,
                     text=True,
@@ -287,6 +292,17 @@ def verify_external_hitl_gate(
                 )
             if proc.returncode == 0:
                 token = proc.stdout.strip()
+
+    parsed_url = urllib.parse.urlparse(resolved_url)
+    if parsed_url.scheme not in ("http", "https"):
+        return {
+            **digest_info,
+            "proposal_id": proposal_id,
+            "profile": clean_profile,
+            "verified": False,
+            "status": "INVALID_HITL_URL_SCHEME",
+            "reason": f"Only http/https schemes permitted for hitl_url (got {parsed_url.scheme!r})",
+        }
 
     query = urllib.parse.urlencode({"expected_sha256": computed_sha})
     endpoint = f"{resolved_url}/v1/hitl/status/{urllib.parse.quote(proposal_id, safe='')}?{query}"
@@ -298,9 +314,9 @@ def verify_external_hitl_gate(
             headers["X-Serverless-Authorization"] = f"Bearer {token}"
             headers["Authorization"] = f"Bearer {os.getenv('HUB_AUTH_TOKEN', '').strip() or 'gcloud-oidc-verified-session'}"
 
-    req = urllib.request.Request(endpoint, headers=headers, method="GET")
+    req = urllib.request.Request(endpoint, headers=headers, method="GET")  # noqa: S310
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310
             remote = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="ignore")
@@ -410,7 +426,288 @@ def validate_inception(repo_root: Path) -> Dict[str, Any]:
     }
 
 
-def validate_execution(repo_root: Path) -> Dict[str, Any]:
+_IGNORED_SCAN_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".hypothesis",
+        ".mypy_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        "_agents",
+    }
+)
+
+_PBT_CODE_PATTERNS = (
+    re.compile(r"\bfrom\s+hypothesis\b|\bimport\s+hypothesis\b|@given\s*\("),
+    re.compile(r"""['"]fast-check['"]|\bfc\.(assert|property|asyncProperty)\s*\("""),
+)
+
+
+def _iter_repo_files(repo_root: Path) -> List[Path]:
+    """Walk `repo_root` skipping virtualenvs, caches, node_modules, and toolkit metadata."""
+    found: List[Path] = []
+    for root, dirs, files in os.walk(repo_root):
+        dirs[:] = sorted(d for d in dirs if d not in _IGNORED_SCAN_DIRS and not d.endswith(".egg-info"))
+        root_path = Path(root)
+        for fname in sorted(files):
+            found.append(root_path / fname)
+    return found
+
+
+def _parse_test_evidence_report(report_path: Path) -> Dict[str, Any]:
+    """Parse JUnit XML or JSON test/eval evidence report (pure stdlib)."""
+    rel = report_path.name
+    if report_path.suffix.lower() == ".xml":
+        try:
+            xml_text = report_path.read_text(encoding="utf-8", errors="ignore")
+            if "<!DOCTYPE" in xml_text.upper() or "<!ENTITY" in xml_text.upper():
+                return {"file": rel, "format": "junit_xml", "valid_pass": False, "error": "Rejected XML with DOCTYPE/ENTITY"}
+            root = ET.fromstring(xml_text)  # noqa: S314
+            suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+            tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+            failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+            errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+            skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+            passed = max(0, tests - failures - errors - skipped)
+            return {
+                "file": rel,
+                "format": "junit_xml",
+                "tests": tests,
+                "passed": passed,
+                "failures": failures,
+                "errors": errors,
+                "valid_pass": tests > 0 and failures == 0 and errors == 0,
+            }
+        except (ET.ParseError, ValueError, OSError) as exc:
+            return {"file": rel, "format": "junit_xml", "valid_pass": False, "error": str(exc)}
+
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8", errors="ignore"))
+    except (json.JSONDecodeError, OSError) as exc:
+        return {"file": rel, "format": "json", "valid_pass": False, "error": str(exc)}
+
+    if not isinstance(data, dict):
+        return {"file": rel, "format": "json", "valid_pass": False, "error": "Top-level JSON must be an object"}
+
+    # Support Vitest JSON, pytest-json-report, and custom agent eval JSON reports
+    if "numTotalTests" in data:
+        total = int(data.get("numTotalTests", 0))
+        failed = int(data.get("numFailedTests", 0))
+        passed = int(data.get("numPassedTests", max(0, total - failed)))
+        ok = bool(data.get("success", failed == 0)) and total > 0 and failed == 0
+        return {"file": rel, "format": "vitest_json", "tests": total, "passed": passed, "failures": failed, "valid_pass": ok}
+
+    if "passed" in data and isinstance(data["passed"], bool):
+        return {
+            "file": rel,
+            "format": "eval_or_runner_json",
+            "valid_pass": bool(data["passed"]),
+            "summary": {k: v for k, v in data.items() if k in ("precision", "groundedness", "saif_block_rate", "returncode", "tests", "failures")},
+        }
+
+    total = int(data.get("total", data.get("tests", 0)))
+    failures = int(data.get("failures", data.get("failed", 0)))
+    errors = int(data.get("errors", 0))
+    status = str(data.get("status", "")).upper()
+    ok = (status in ("PASS", "PASSED", "OK") or total > 0) and failures == 0 and errors == 0
+    return {"file": rel, "format": "json", "tests": total, "failures": failures, "errors": errors, "valid_pass": ok}
+
+
+def audit_test_and_eval_inventory(repo_root: Path, workload_type: str = "hybrid") -> Dict[str, Any]:
+    """Mechanically verify actual unit test files, PBT code (`hypothesis`/`fast-check`), eval runners, and reports."""
+    all_files = _iter_repo_files(repo_root)
+    unit_test_files: List[str] = []
+    pbt_files: List[str] = []
+    eval_files: List[str] = []
+    evidence_reports: List[Dict[str, Any]] = []
+
+    for p in all_files:
+        rel = p.relative_to(repo_root).as_posix()
+        lname = p.name.lower()
+        parts_lower = [part.lower() for part in p.relative_to(repo_root).parts]
+
+        is_py_test = p.suffix == ".py" and (lname.startswith("test_") or lname.endswith("_test.py"))
+        is_js_test = bool(re.search(r"\.(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$", lname))
+        if is_py_test or is_js_test:
+            unit_test_files.append(rel)
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            if any(pat.search(text) for pat in _PBT_CODE_PATTERNS):
+                pbt_files.append(rel)
+
+        if "evals" in parts_lower and p.suffix in (".py", ".json", ".jsonl", ".yaml", ".yml"):
+            eval_files.append(rel)
+
+        in_report_dir = any(d in parts_lower[:-1] for d in ("artifacts", "reports", "test-results"))
+        is_report_name = any(tok in lname for tok in ("junit", "pytest", "vitest", "eval", "test-report", "test_report"))
+        if p.suffix.lower() in (".xml", ".json") and (in_report_dir or is_report_name) and not lname.startswith("package"):
+            parsed = _parse_test_evidence_report(p)
+            parsed["file"] = rel
+            evidence_reports.append(parsed)
+
+    requires_evals = workload_type != "regular"
+    has_unit_tests = len(unit_test_files) > 0
+    has_pbt = len(pbt_files) > 0
+    has_evals = (len(eval_files) > 0) if requires_evals else True
+    passing_reports = [r for r in evidence_reports if r.get("valid_pass")]
+    failing_reports = [r for r in evidence_reports if not r.get("valid_pass")]
+
+    return {
+        "workload_type": workload_type,
+        "unit_test_files_count": len(unit_test_files),
+        "unit_test_files": unit_test_files[:25],
+        "pbt_files_count": len(pbt_files),
+        "pbt_files": pbt_files[:25],
+        "eval_files_count": len(eval_files),
+        "eval_files": eval_files[:25] if requires_evals else "N/A (Regular App)",
+        "has_unit_tests": has_unit_tests,
+        "has_pbt": has_pbt,
+        "has_evals": has_evals,
+        "evidence_reports": evidence_reports,
+        "has_passing_evidence": len(passing_reports) > 0 and len(failing_reports) == 0,
+        "inventory_valid": has_unit_tests and has_pbt and has_evals,
+    }
+
+
+def run_local_test_and_eval_suites(repo_root: Path, workload_type: str = "hybrid") -> Dict[str, Any]:
+    """Execute real local Unit/PBT/Eval runners and persist evidence reports under `artifacts/`."""
+    artifacts_dir = repo_root / "artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    runs: List[Dict[str, Any]] = []
+
+    # 1. Python pytest (Unit + Hypothesis PBT)
+    py_tests_exist = any(
+        p.suffix == ".py" and (p.name.startswith("test_") or p.name.endswith("_test.py"))
+        for p in _iter_repo_files(repo_root)
+    )
+    if py_tests_exist:
+        pytest_bin = repo_root / ".venv" / "bin" / "pytest"
+        resolved_pytest = str(pytest_bin) if pytest_bin.exists() else (shutil.which("pytest") or "pytest")
+        cmd = [resolved_pytest, "-v", f"--junitxml={artifacts_dir / 'pytest-junit.xml'}"]
+        try:
+            proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, timeout=600)  # noqa: S603
+            runs.append({
+                "runner": "pytest",
+                "command": " ".join(cmd),
+                "returncode": proc.returncode,
+                "passed": proc.returncode == 0,
+                "report": "artifacts/pytest-junit.xml",
+                "output_tail": (proc.stdout + "\n" + proc.stderr).strip()[-800:],
+            })
+        except (OSError, subprocess.SubprocessError) as exc:
+            runs.append({"runner": "pytest", "passed": False, "error": str(exc)})
+
+    # 2. Frontend npm run test (Vitest + fast-check PBT)
+    pkg_json = repo_root / "package.json"
+    if pkg_json.exists():
+        try:
+            pkg = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(pkg.get("scripts"), dict) and "test" in pkg["scripts"]:
+                npm_bin = shutil.which("npm") or "npm"
+                cmd = [npm_bin, "run", "test", "--", "--run"] if "vitest" in str(pkg["scripts"]["test"]).lower() else [npm_bin, "run", "test"]
+                proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, timeout=600)  # noqa: S603
+                fe_report = {
+                    "runner": "npm_test",
+                    "command": " ".join(cmd),
+                    "returncode": proc.returncode,
+                    "passed": proc.returncode == 0,
+                }
+                (artifacts_dir / "frontend-test-report.json").write_text(json.dumps(fe_report, indent=2), encoding="utf-8")
+                runs.append({**fe_report, "report": "artifacts/frontend-test-report.json", "output_tail": (proc.stdout + "\n" + proc.stderr).strip()[-800:]})
+        except (json.JSONDecodeError, OSError, subprocess.SubprocessError) as exc:
+            runs.append({"runner": "npm_test", "passed": False, "error": str(exc)})
+
+    # 3. AI Agent evaluation runner (`evals/run_eval.py`) for AI Agent / Hybrid workloads
+    eval_runner = repo_root / "evals" / "run_eval.py"
+    if workload_type != "regular" and eval_runner.exists():
+        py_bin = repo_root / ".venv" / "bin" / "python"
+        cmd = [str(py_bin) if py_bin.exists() else sys.executable, str(eval_runner)]
+        try:
+            proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, timeout=600)  # noqa: S603
+            ev_report = {
+                "runner": "agent_eval",
+                "command": " ".join(cmd),
+                "returncode": proc.returncode,
+                "passed": proc.returncode == 0,
+            }
+            (artifacts_dir / "agent-eval-report.json").write_text(json.dumps(ev_report, indent=2), encoding="utf-8")
+            runs.append({**ev_report, "report": "artifacts/agent-eval-report.json", "output_tail": (proc.stdout + "\n" + proc.stderr).strip()[-800:]})
+        except (OSError, subprocess.SubprocessError) as exc:
+            runs.append({"runner": "agent_eval", "passed": False, "error": str(exc)})
+
+    return {
+        "executed": len(runs) > 0,
+        "all_passed": len(runs) > 0 and all(r.get("passed") is True for r in runs),
+        "runs": runs,
+    }
+
+
+def audit_cloudbuild_yaml(repo_root: Path, workload_type: str = "hybrid") -> Dict[str, Any]:
+    """Verify `cloudbuild.yaml` enforces SLSA L3, Cloud Logging, real tests/evals, cryptographic HITL, and real spec sync."""
+    cb_path = repo_root / "cloudbuild.yaml"
+    if not cb_path.exists():
+        return {
+            "exists": False,
+            "valid": False,
+            "errors": ["Missing cloudbuild.yaml at repository root (all CI/CD builds must run via --config=cloudbuild.yaml)."],
+            "warnings": [],
+        }
+
+    text = cb_path.read_text(encoding="utf-8", errors="ignore")
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    if not re.search(r"requestedVerifyOption\s*:\s*VERIFIED\b", text):
+        errors.append("cloudbuild.yaml missing SLSA Level 3 provenance option: `requestedVerifyOption: VERIFIED`.")
+
+    if re.search(r"logging\s*:\s*LEGACY\b", text):
+        errors.append("cloudbuild.yaml uses prohibited `logging: LEGACY`; require `logging: CLOUD_LOGGING_ONLY`.")
+    elif not (
+        re.search(r"logging\s*:\s*CLOUD_LOGGING_ONLY\b", text)
+        or re.search(r"defaultLogsBucketBehavior\s*:\s*REGIONAL_USER_OWNED_BUCKET\b", text)
+    ):
+        errors.append("cloudbuild.yaml missing `logging: CLOUD_LOGGING_ONLY` (or `defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET`).")
+
+    if not re.search(r"\b(pytest|vitest|npm\s+(run\s+)?test|go\s+test|cargo\s+test|mvn\s+test)\b", text):
+        errors.append("cloudbuild.yaml does not invoke any automated test suite (`pytest`, `vitest`, `npm run test`, etc.).")
+
+    if workload_type != "regular" and not re.search(r"(evals/|agents-cli\s+eval|run_eval\.py)", text):
+        errors.append("AI Agent / Hybrid cloudbuild.yaml missing agent evaluation step (`evals/run_eval.py` or `agents-cli eval`).")
+
+    # Detect stubbed HITL gate check (checking non-empty env var without calling --verify-hitl-gate or /v1/hitl/)
+    has_hitl_mention = bool(re.search(r"hitl", text, re.IGNORECASE))
+    has_real_hitl_verify = bool(re.search(r"(--verify-hitl-gate|/v1/hitl/(status|verify))", text))
+    if has_hitl_mention and not has_real_hitl_verify:
+        errors.append("cloudbuild.yaml HITL gate step is stubbed (must run `validate_sdlc_gate.py --verify-hitl-gate` or query `/v1/hitl/status`).")
+
+    # Detect stubbed Spanner spec sync (mentioning sync/specs without calling /v1/specs/sync or sync-specs.sh)
+    has_sync_mention = bool(re.search(r"(sync[-_ ]?specs|spanner[-_ ]?sync)", text, re.IGNORECASE))
+    has_real_spec_sync = bool(re.search(r"(/v1/specs/sync|sync-specs\.sh)", text))
+    if has_sync_mention and not has_real_spec_sync:
+        errors.append("cloudbuild.yaml spec-sync step is stubbed (must POST to `/v1/specs/sync` or invoke `sync-specs.sh`).")
+
+    if not re.search(r"(ruff|mypy|semgrep|trivy|cm\s+find|codemender)", text, re.IGNORECASE):
+        warnings.append("cloudbuild.yaml has no SAST / static security linter step (CodeMender `cm find` or `ruff --select S` / `trivy`).")
+
+    return {
+        "exists": True,
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def validate_execution(
+    repo_root: Path,
+    *,
+    require_test_evidence: bool = False,
+    run_tests: bool = False,
+) -> Dict[str, Any]:
     """Check Phase 2 (Execution / SDD) specifications, workload-aware WAF/SAIF audit, and plan reports."""
     features_dir = repo_root / "specs" / "features"
     plan_dir = repo_root / "specs" / "plan"
@@ -479,27 +776,54 @@ def validate_execution(repo_root: Path) -> Dict[str, Any]:
 
     all_specs_valid = len(spec_validation) > 0 and all(s["valid"] for s in spec_validation)
     has_progress_report = len(progress_reports) > 0
+    ws_workload_type = (
+        "regular"
+        if spec_validation and all(s["workload_type"] == "regular" for s in spec_validation)
+        else "hybrid"
+    )
+    execution_run = run_local_test_and_eval_suites(repo_root, workload_type=ws_workload_type) if run_tests else None
+    test_eval_audit = audit_test_and_eval_inventory(repo_root, workload_type=ws_workload_type)
+
+    tests_ok = True
+    if run_tests:
+        tests_ok = bool(
+            test_eval_audit["inventory_valid"]
+            and execution_run is not None
+            and execution_run["all_passed"]
+        )
+    elif require_test_evidence:
+        tests_ok = bool(test_eval_audit["inventory_valid"] and test_eval_audit["has_passing_evidence"])
+
+    passed = all_specs_valid and has_progress_report and tests_ok
+    if passed:
+        status = "PASSED"
+    elif not (all_specs_valid and has_progress_report):
+        status = "INCOMPLETE_SDD_ARTIFACTS"
+    else:
+        status = "MISSING_OR_FAILING_TEST_EVIDENCE"
 
     return {
         "phase": "Phase 2: Execution (Spec-Driven Development Cycle)",
-        "status": "PASSED" if (all_specs_valid and has_progress_report) else "INCOMPLETE_SDD_ARTIFACTS",
+        "status": status,
         "checks": {
             "feature_specs_count": len(feature_specs),
             "feature_specs_validation": spec_validation,
             "progress_reports_found": [str(p.relative_to(repo_root)) for p in progress_reports],
+            "mechanical_test_and_eval_audit": test_eval_audit,
+            **({"test_execution_results": execution_run} if execution_run is not None else {}),
         },
         "gate_reminders": [
             "Analyze requirements/codebase first and use ask_question to complete all required sections of sdd-template.md (Document Control + Sections 1–10; zero TBD or [e.g., ...] placeholders).",
             "Ensure Document Control selects a single Workload Type (`Regular App`, `AI Agent`, or `Hybrid`) and omits `[AI-Agent Only]` items for Regular Apps.",
-            "Ensure every implementation step (Section 9) has passing Deterministic Unit Tests and Generative Property-Based Tests (PBT).",
+            "Before GATE_2_OPERATION, run `validate_sdlc_gate.py --phase execution --run-tests` to mechanically verify Unit Tests, Hypothesis/fast-check PBT, and Agent Evals and bind artifacts/*.xml|json into the gate SHA-256.",
             "Ensure any test or agent eval failures were resolved via the Mandatory 4-Step RCA Protocol (Rule 13).",
             "Ensure SDD in specs/features/ is synchronized with code (Zero Spec Drift) and specs/plan/ (Section 10) is updated.",
-            "Obtain explicit Gate 2 sign-off from user via ask_question before entering Phase 3 (Operation).",
+            "Obtain explicit Gate 2 sign-off via open_phase_gate + get_hitl_approval_status before entering Phase 3 (Operation).",
         ],
     }
 
 
-def validate_operation(repo_root: Path) -> Dict[str, Any]:
+def validate_operation(repo_root: Path, *, run_tests: bool = False) -> Dict[str, Any]:
     """Check Phase 3 (Operation) SAST reports, workload-aware WAF/SAIF audit, unified .env, deployment manifests, and Git state."""
     docs_dir = repo_root / "docs"
     features_dir = repo_root / "specs" / "features"
@@ -543,6 +867,9 @@ def validate_operation(repo_root: Path) -> Dict[str, Any]:
         "cloudbuild_yaml": (repo_root / "cloudbuild.yaml").exists(),
         "terraform_dir": (repo_root / "terraform").exists(),
     }
+    cloudbuild_audit = audit_cloudbuild_yaml(repo_root, workload_type=ws_workload_type)
+    op_test_run = run_local_test_and_eval_suites(repo_root, workload_type=ws_workload_type) if run_tests else None
+    test_eval_audit = audit_test_and_eval_inventory(repo_root, workload_type=ws_workload_type)
 
     waf_saif_workspace_audit: Dict[str, Any] = {"available": scan_waf_saif is not None}
     no_waf_conflicts = True
@@ -566,16 +893,17 @@ def validate_operation(repo_root: Path) -> Dict[str, Any]:
         }
 
     git_info: Dict[str, Any] = {"is_git_repo": False}
+    git_bin = shutil.which("git")
     try:
-        branch_proc = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        branch_proc = subprocess.run(  # noqa: S603
+            [git_bin or "git", "rev-parse", "--abbrev-ref", "HEAD"],
             cwd=repo_root,
             capture_output=True,
             text=True,
             timeout=10,
         )
-        status_proc = subprocess.run(
-            ["git", "status", "--porcelain"],
+        status_proc = subprocess.run(  # noqa: S603
+            [git_bin or "git", "status", "--porcelain"],
             cwd=repo_root,
             capture_output=True,
             text=True,
@@ -591,23 +919,37 @@ def validate_operation(repo_root: Path) -> Dict[str, Any]:
     except Exception as exc:
         git_info["error"] = str(exc)
 
+    tests_ready = bool(
+        test_eval_audit["inventory_valid"]
+        and (op_test_run["all_passed"] if op_test_run is not None else test_eval_audit["has_passing_evidence"])
+    )
+    ready = bool(
+        codemender_reports
+        and git_info.get("working_tree_clean")
+        and no_waf_conflicts
+        and cloudbuild_audit["valid"]
+        and tests_ready
+    )
     return {
         "phase": "Phase 3: Operation (Repository Integration & Deployment)",
-        "status": "READY" if (codemender_reports and git_info.get("working_tree_clean") and no_waf_conflicts) else "PENDING_OPERATIONAL_GATES",
+        "status": "READY" if ready else "PENDING_OPERATIONAL_GATES",
         "checks": {
             "codemender_sast_reports": codemender_reports,
             "chained_waf_saif_workspace_audit": waf_saif_workspace_audit,
             "unified_env_validation": env_files_checked,
             "deployment_manifests": deployment_artifacts,
+            "cloudbuild_pipeline_audit": cloudbuild_audit,
+            "mechanical_test_and_eval_audit": test_eval_audit,
+            **({"test_execution_results": op_test_run} if op_test_run is not None else {}),
             "git_repository_state": git_info,
         },
         "gate_reminders": [
             "Verify CodeMender SAST (cm find, cm verify, cm fix) shows zero unaddressed High/Critical vulnerabilities.",
             "Verify chained Google Cloud WAF [& SAIF] audit (validate_waf_saif.py) shows zero conflicts.",
-            "Verify unified .env / .env.example contains shared core, NONPROD_*, and PROD_* blocks with zero committed secrets.",
-            "Verify clean Git working tree on target branch (main/develop for Non-Prod; reviewed PR for prod/release).",
-            "Execute Cloud Build & Terraform Infra Manager deploy to Cloud Run (`cloud_run`) — plus `agents-cli deploy` (`agent_runtime`) if Workload Type is AI Agent / Hybrid.",
-            "Verify live /healthz smoke tests (and DLP-safe live `agents-cli eval` if AI Agent / Hybrid) and record in specs/plan/.",
+            "Verify real Unit Tests, PBT (`hypothesis`/`fast-check`), and Agent Evals passed with reports under `artifacts/`.",
+            "Verify non-stubbed `cloudbuild.yaml` (`requestedVerifyOption: VERIFIED`, `logging: CLOUD_LOGGING_ONLY`, real HITL & `/v1/specs/sync`) — NEVER bypass via `gcloud builds submit --tag`.",
+            "Verify clean Git working tree on target branch (PR-only merge to `main`/`prod`).",
+            "Execute Cloud Build (`gcloud builds submit --config=cloudbuild.yaml`) & Terraform Infra Manager deploy, live `/healthz` smoke test, and Speed-1 Spanner spec sync.",
         ],
     }
 
@@ -657,6 +999,21 @@ def main() -> None:
         choices=["lite", "standard", "sovereign"],
         default=os.getenv("TOOLKIT_PROFILE", "standard"),
         help="Toolkit strictness profile (lite|standard|sovereign)",
+    )
+    parser.add_argument(
+        "--require-test-evidence",
+        action="store_true",
+        help="Mechanically require Unit tests, PBT (`hypothesis`/`fast-check`), Agent Evals (if AI/Hybrid), and passing test/eval reports under artifacts/",
+    )
+    parser.add_argument(
+        "--run-tests",
+        action="store_true",
+        help="Execute local Unit, PBT, and Agent Eval suites and write evidence reports under artifacts/ (implies --require-test-evidence)",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero (1) if any validated phase gate does not pass",
     )
     parser.add_argument(
         "--json",
@@ -728,15 +1085,26 @@ def main() -> None:
     if target_phase in ("inception", "all"):
         results.append(validate_inception(repo_root))
     if target_phase in ("execution", "all"):
-        results.append(validate_execution(repo_root))
+        results.append(
+            validate_execution(
+                repo_root,
+                require_test_evidence=args.require_test_evidence,
+                run_tests=args.run_tests,
+            )
+        )
     if target_phase in ("operation", "all"):
-        results.append(validate_operation(repo_root))
+        results.append(validate_operation(repo_root, run_tests=args.run_tests))
+
+    passing_statuses = {"READY_FOR_GATE_1_REVIEW", "PASSED", "READY"}
+    all_passed = all(r.get("status") in passing_statuses for r in results)
 
     if args.json:
-        payload: Dict[str, Any] = {"repo_root": str(repo_root), "validations": results}
+        payload: Dict[str, Any] = {"repo_root": str(repo_root), "all_passed": all_passed, "validations": results}
         if init_res is not None:
             payload["initialization"] = init_res
         print(json.dumps(payload, indent=2))
+        if (args.strict or args.run_tests or args.require_test_evidence) and not all_passed:
+            raise SystemExit(1)
         return
 
     print(f"=== AI-SDLC Gate Validation Report ({repo_root}) ===")
@@ -748,6 +1116,8 @@ def main() -> None:
         print("  Gate Requirements & Reminders:")
         for rem in res["gate_reminders"]:
             print(f"    * {rem}")
+    if (args.strict or args.run_tests or args.require_test_evidence) and not all_passed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

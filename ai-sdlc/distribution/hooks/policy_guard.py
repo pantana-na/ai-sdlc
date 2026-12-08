@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from pathlib import Path
 from typing import Any
 
 DANGEROUS_SHELL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -78,6 +79,74 @@ FILE_MUTATION_TOOLS = frozenset(
 )
 
 DOC_PROSE_EXTENSIONS = frozenset({".md", ".mdx", ".txt", ".rst", ".adoc"})
+
+_CLOUDBUILD_SUBMIT_RE = re.compile(r"\bgcloud\s+builds\s+submit\b", re.IGNORECASE)
+_CLOUDBUILD_TAG_FLAG_RE = re.compile(r"(?:^|\s)(--tag(?:\s|=|$)|-t(?:\s|=|$))")
+_CLOUDBUILD_CONFIG_FLAG_RE = re.compile(r"(?:^|\s)--config(?:\s|=)")
+_CD_DIR_RE = re.compile(r"\bcd\s+(['\"]?)([^'\"&;|\n]+?)\1(?:\s*[&;|\n]|$)")
+
+
+def _is_shell_tool(tool_name: str) -> bool:
+    lname = tool_name.lower()
+    return lname in SHELL_AND_EXEC_TOOLS or any(tok in lname for tok in ("shell", "bash", "exec", "command", "terminal"))
+
+
+def _dir_has_cloudbuild_yaml(start_dir: Path) -> bool:
+    """Return True if `start_dir` (or an ancestor up to repo `.git` root) contains `cloudbuild.yaml`."""
+    try:
+        cur = start_dir.resolve()
+    except OSError:
+        return False
+    if cur.is_file():
+        cur = cur.parent
+    for _ in range(5):
+        if (cur / "cloudbuild.yaml").is_file() or (cur / "cloudbuild.yml").is_file():
+            return True
+        if (cur / ".git").exists() or cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def _detect_cloudbuild_tag_bypass(cmd_text: str, event: dict[str, Any], tool_input: Any) -> str | None:
+    """Block `gcloud builds submit --tag` (without `--config=...`) when the repo defines `cloudbuild.yaml`."""
+    if not _CLOUDBUILD_SUBMIT_RE.search(cmd_text):
+        return None
+    if not _CLOUDBUILD_TAG_FLAG_RE.search(cmd_text):
+        return None
+    if _CLOUDBUILD_CONFIG_FLAG_RE.search(cmd_text):
+        return None
+
+    candidate_dirs: list[Path] = []
+    for raw_dir in (
+        event.get("cwd"),
+        event.get("workspaceRoot"),
+        tool_input.get("cwd") if isinstance(tool_input, dict) else None,
+        tool_input.get("Cwd") if isinstance(tool_input, dict) else None,
+    ):
+        if isinstance(raw_dir, str) and raw_dir.strip():
+            candidate_dirs.append(Path(raw_dir.strip()))
+
+    for m in _CD_DIR_RE.finditer(cmd_text):
+        cd_target = m.group(2).strip()
+        if cd_target:
+            candidate_dirs.append(Path(cd_target).expanduser())
+
+    tokens = cmd_text.strip().split()
+    if tokens:
+        tail_path = Path(tokens[-1].strip("'\"")).expanduser()
+        if tail_path.exists():
+            candidate_dirs.append(tail_path)
+
+    if not candidate_dirs:
+        candidate_dirs.append(Path.cwd())
+
+    if any(_dir_has_cloudbuild_yaml(d) for d in candidate_dirs):
+        return (
+            "Blocked Cloud Build CI bypass: 'gcloud builds submit --tag' skips cloudbuild.yaml "
+            "(tests, PBT, agent evals, SAST, SLSA L3 & HITL). Use 'gcloud builds submit --config=cloudbuild.yaml' instead."
+        )
+    return None
 
 
 def _extract_target_path(tool_input: Any) -> str:
@@ -153,10 +222,16 @@ def evaluate_pre_tool_use(event: dict[str, Any]) -> dict[str, Any]:
         }
 
     if _should_scan_shell_patterns(tool_name, tool_input):
-        for leaf in _extract_leaf_strings(tool_input):
+        leaves = _extract_leaf_strings(tool_input)
+        for leaf in leaves:
             for label, pattern in DANGEROUS_SHELL_PATTERNS:
                 if pattern.search(leaf):
                     return {"decision": "deny", "reason": f"Blocked dangerous pattern: {label}"}
+        if _is_shell_tool(tool_name):
+            for leaf in leaves:
+                cb_bypass = _detect_cloudbuild_tag_bypass(leaf, event, tool_input)
+                if cb_bypass:
+                    return {"decision": "deny", "reason": cb_bypass}
 
     lname = tool_name.lower()
     if lname in BROWSER_OR_HTTP_TOOLS or any(tok in lname for tok in ("browser", "http", "fetch", "url")):
