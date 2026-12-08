@@ -1178,3 +1178,33 @@ def test_validate_sdlc_gate_frontend_subfolder_echo_stub_gcloudignore_scan_hygie
     gi_ok = gate_mod.audit_cloudbuild_yaml(tmp_path, workload_type="hybrid")
     assert gi_ok["valid"] is True, f"Unexpected errors: {gi_ok['errors']}"
     assert gi_ok["warnings"] == []
+
+    # 6. Verify canonical cloudbuild.app-template.yaml incorporates all 6 live Cloud Build fixes:
+    tpl_text = skill_tpl.read_text(encoding="utf-8")
+    assert "3a-build-and-push-container" in tpl_text
+    assert 'name: "gcr.io/cloud-builders/docker"' in tpl_text
+    assert "3b-pin-digest-and-cve-scan" in tpl_text
+    assert "basic.python_location" in tpl_text
+    assert ":generateIdToken" in tpl_text
+    assert "gcloud auth print-identity-token" not in tpl_text
+    assert "gcloud run services update " in tpl_text
+    assert "--to-latest" in tpl_text
+    assert "x-goog-iap-generated-response" in tpl_text
+
+    # 7. Multi-line Python HITL verification script (url & urllib.request.Request on separate lines) passes audit
+    (tmp_path / "cloudbuild.yaml").write_text(
+        "options:\n  requestedVerifyOption: VERIFIED\n  logging: CLOUD_LOGGING_ONLY\nsteps:\n"
+        "  - id: test\n    name: python:3.12\n    args: ['bash', '-c', 'pytest && python3 evals/run_eval.py']\n"
+        "  - id: hitl-check\n    name: gcr.io/google.com/cloudsdktool/google-cloud-cli:slim\n    args:\n"
+        "      - '-c'\n"
+        "      - |\n"
+        "        python3 - <<'PY'\n"
+        "        import urllib.request\n"
+        "        url = 'https://hitl.example/v1/hitl/status/GATE3-1'\n"
+        "        req = urllib.request.Request(url)\n"
+        "        urllib.request.urlopen(req)\n"
+        "        PY\n",
+        encoding="utf-8",
+    )
+    ml_hitl = gate_mod.audit_cloudbuild_yaml(tmp_path, workload_type="hybrid")
+    assert ml_hitl["valid"] is True, f"Multi-line HITL script falsely flagged: {ml_hitl['errors']}"

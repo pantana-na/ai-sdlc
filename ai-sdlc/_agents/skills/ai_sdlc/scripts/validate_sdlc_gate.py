@@ -795,7 +795,11 @@ def audit_cloudbuild_yaml(repo_root: Path, workload_type: str = "hybrid") -> Dic
     # Detect stubbed HITL gate check (checking non-empty env var or echo without calling --verify-hitl-gate or /v1/hitl/)
     has_hitl_mention = bool(re.search(r"hitl", text, re.IGNORECASE))
     has_real_hitl_verify = bool(
-        re.search(r"(--verify-hitl-gate|(?:curl|urllib|httpx|requests)\b[^\n]*/v1/hitl/(?:status|verify))", active_text)
+        re.search(r"--verify-hitl-gate", active_text)
+        or (
+            re.search(r"/v1/hitl/(?:status|verify)", active_text)
+            and re.search(r"\b(curl|urllib\.request|httpx|requests|GET|POST)\b", active_text)
+        )
     )
     if has_hitl_mention and not has_real_hitl_verify:
         errors.append("cloudbuild.yaml HITL gate step is stubbed (must run `validate_sdlc_gate.py --verify-hitl-gate` or query `/v1/hitl/status`).")
