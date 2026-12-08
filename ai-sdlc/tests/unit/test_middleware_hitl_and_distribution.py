@@ -1100,3 +1100,81 @@ def test_validate_sdlc_gate_mechanical_tests_pbt_evals_cloudbuild_and_junit_pbt(
         assert parsed["valid_pass"] is expected
 
     _prop_junit()
+
+
+def test_validate_sdlc_gate_frontend_subfolder_echo_stub_gcloudignore_scan_hygiene_and_skill_bundle(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import importlib.util
+    import types
+
+    toolkit_root = Path(__file__).resolve().parents[2]
+    gate_script = toolkit_root / "_agents" / "skills" / "ai_sdlc" / "scripts" / "validate_sdlc_gate.py"
+    spec = importlib.util.spec_from_file_location("validate_sdlc_gate_mod2", gate_script)
+    assert spec and spec.loader
+    gate_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate_mod)
+
+    # 1. Bundled cloudbuild.app-template.yaml exists inside ai_sdlc skill, matches ci/ copy, passes with 0 errors/warnings
+    ci_tpl = toolkit_root / "ci" / "cloudbuild.app-template.yaml"
+    skill_tpl = toolkit_root / "_agents" / "skills" / "ai_sdlc" / "examples" / "cloudbuild.app-template.yaml"
+    assert skill_tpl.is_file()
+    assert skill_tpl.read_text(encoding="utf-8") == ci_tpl.read_text(encoding="utf-8")
+
+    # 2. Scan hygiene: .venv, .terraform, .cache, ~, and hidden dirs are ignored; real tests counted
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_real.py").write_text("from hypothesis import given\ndef test_ok(): pass\n", encoding="utf-8")
+    for noisy in (".venv/lib", ".terraform/modules", ".cache/pip", "~/cache", ".hidden_cache"):
+        d = tmp_path / noisy
+        d.mkdir(parents=True)
+        (d / "test_noise.py").write_text("def test_noise(): pass\n", encoding="utf-8")
+
+    inv = gate_mod.audit_test_and_eval_inventory(tmp_path, workload_type="regular")
+    assert inv["unit_test_files_count"] == 1
+    assert inv["unit_test_files"] == ["tests/test_real.py"]
+
+    # 3. Frontend subfolder (`frontend/package.json`) discovered and executed by run_local_test_and_eval_suites
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "package.json").write_text(
+        '{"name": "fe", "scripts": {"test": "vitest run"}}\n', encoding="utf-8"
+    )
+    invoked_cwds: list[Path] = []
+
+    def _fake_run(cmd, cwd=None, **_kwargs):
+        invoked_cwds.append(Path(cwd))
+        return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(gate_mod.subprocess, "run", _fake_run)
+    run_res = gate_mod.run_local_test_and_eval_suites(tmp_path, workload_type="regular")
+    assert run_res["all_passed"] is True
+    assert (tmp_path / "frontend") in invoked_cwds
+    assert (tmp_path / "artifacts" / "frontend-test-report.json").is_file()
+
+    # 4. Echo-stubbed `/v1/specs/sync` MUST FAIL audit_cloudbuild_yaml even when URL appears in echo
+    (tmp_path / "cloudbuild.yaml").write_text(
+        "options:\n  requestedVerifyOption: VERIFIED\n  logging: CLOUD_LOGGING_ONLY\nsteps:\n"
+        "  - id: test\n    name: python:3.12\n    args: ['bash', '-c', 'pytest && python3 evals/run_eval.py']\n"
+        "  - id: sync-specs-to-spanner\n    name: bash\n    args:\n"
+        "      - '-c'\n"
+        "      - |\n"
+        "        echo \"Spec sync endpoint configured: ${_MIDDLEWARE_URL}/v1/specs/sync\"\n",
+        encoding="utf-8",
+    )
+    stub_audit = gate_mod.audit_cloudbuild_yaml(tmp_path, workload_type="hybrid")
+    assert stub_audit["valid"] is False
+    assert any("spec-sync step is stubbed" in e for e in stub_audit["errors"])
+    assert any("CVE" in w for w in stub_audit["warnings"])
+    assert any("/healthz" in w for w in stub_audit["warnings"])
+
+    # 5. `.gcloudignore` excluding specs/ or .env.* without !.env.example MUST FAIL; fixing both PASSES
+    (tmp_path / "cloudbuild.yaml").write_text(skill_tpl.read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / ".gcloudignore").write_text(".venv/\nspecs/\n.env.*\n", encoding="utf-8")
+    gi_bad = gate_mod.audit_cloudbuild_yaml(tmp_path, workload_type="hybrid")
+    assert gi_bad["valid"] is False
+    assert any("specs/" in e for e in gi_bad["errors"])
+    assert any(".env.example" in e for e in gi_bad["errors"])
+
+    (tmp_path / ".gcloudignore").write_text(".venv/\n.env.*\n!.env.example\n", encoding="utf-8")
+    gi_ok = gate_mod.audit_cloudbuild_yaml(tmp_path, workload_type="hybrid")
+    assert gi_ok["valid"] is True, f"Unexpected errors: {gi_ok['errors']}"
+    assert gi_ok["warnings"] == []

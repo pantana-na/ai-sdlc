@@ -4,12 +4,15 @@
 # via Cloud Build 2nd Gen Triggers (PR Trigger with `_DRY_RUN_PR=true`, and
 # `main` Merge Trigger with `_DRY_RUN_PR=false`).
 #
-# Build Context Hygiene (`.gcloudignore` vs `.dockerignore`):
-#   - Keep `specs/` and `docs/` OUT of `.gcloudignore` so Cloud Build can verify
-#     HITL SHA-256 hashes and run `POST /v1/specs/sync`.
-#   - Keep `specs/`, `docs/`, `.venv/`, `node_modules/`, `.hypothesis/`,
-#     `**/__pycache__/`, and `*.egg-info/` IN `.dockerignore` to keep container
-#     images minimal.
+# Build Context & Git Hygiene (`.gcloudignore` vs `.dockerignore` vs `.gitignore`):
+#   - `.gcloudignore`: keep `specs/`, `docs/`, and `.env.example` (`!.env.example`
+#     after `.env.*`) OUT of `.gcloudignore` so Cloud Build can run config tests,
+#     verify HITL SHA-256 hashes, and execute `POST /v1/specs/sync`.
+#   - `.dockerignore`: exclude `specs/`, `docs/`, `.venv/`, `node_modules/`,
+#     `.hypothesis/`, `artifacts/`, `**/__pycache__/`, and `*.egg-info/` to keep
+#     container images minimal.
+#   - `.gitignore`: add `artifacts/` so local `--run-tests` JUnit/JSON reports
+#     never dirty `working_tree_clean` in `validate_operation()`.
 #
 # Full End-to-End Stages (Zero Spanner IAM needed in customer app repos!):
 #   - Step 1:  SDD gate + Python static quality (`ruff`, `mypy`) + Unit & Hypothesis PBT (`pytest`)

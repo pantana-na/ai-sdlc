@@ -149,6 +149,10 @@ def scaffold_workspace(repo_root: Path, skill_dir: Path) -> Dict[str, Any]:
         "source_templates": str(examples_dir.relative_to(repo_root)) if examples_dir.is_relative_to(repo_root) else str(examples_dir),
         "created_files": created_files,
         "skipped_existing_files": skipped_existing,
+        "recommended_next_steps": [
+            "Add `artifacts/` to `.gitignore` so `--run-tests` JUnit/JSON evidence reports do not dirty `working_tree_clean`.",
+            "Copy `examples/cloudbuild.app-template.yaml` from the `ai-sdlc` skill bundle to `cloudbuild.yaml` and ensure `.gcloudignore` keeps `specs/` and `!.env.example`.",
+        ],
     }
 
 
@@ -437,11 +441,20 @@ _IGNORED_SCAN_DIRS = frozenset(
         ".hypothesis",
         ".mypy_cache",
         ".ruff_cache",
+        ".terraform",
+        ".cache",
+        ".tox",
+        ".nox",
+        ".next",
+        "~",
+        "coverage",
         "dist",
         "build",
         "_agents",
     }
 )
+
+_FRONTEND_APP_SUBDIRS = ("frontend", "web", "client", "app", "ui")
 
 _PBT_CODE_PATTERNS = (
     re.compile(r"\bfrom\s+hypothesis\b|\bimport\s+hypothesis\b|@given\s*\("),
@@ -449,11 +462,19 @@ _PBT_CODE_PATTERNS = (
 )
 
 
+def _is_ignored_dir(dirname: str) -> bool:
+    if dirname in _IGNORED_SCAN_DIRS or dirname.endswith(".egg-info"):
+        return True
+    if dirname.startswith(".") and dirname != ".github":
+        return True
+    return False
+
+
 def _iter_repo_files(repo_root: Path) -> List[Path]:
-    """Walk `repo_root` skipping virtualenvs, caches, node_modules, and toolkit metadata."""
+    """Walk `repo_root` skipping virtualenvs, hidden caches, node_modules, terraform, and toolkit metadata."""
     found: List[Path] = []
     for root, dirs, files in os.walk(repo_root):
-        dirs[:] = sorted(d for d in dirs if d not in _IGNORED_SCAN_DIRS and not d.endswith(".egg-info"))
+        dirs[:] = sorted(d for d in dirs if not _is_ignored_dir(d))
         root_path = Path(root)
         for fname in sorted(files):
             found.append(root_path / fname)
@@ -602,25 +623,62 @@ def run_local_test_and_eval_suites(repo_root: Path, workload_type: str = "hybrid
         except (OSError, subprocess.SubprocessError) as exc:
             runs.append({"runner": "pytest", "passed": False, "error": str(exc)})
 
-    # 2. Frontend npm run test (Vitest + fast-check PBT)
-    pkg_json = repo_root / "package.json"
-    if pkg_json.exists():
+    # 2. Frontend npm run test (Vitest + fast-check PBT) at repo root and first-level app subdirectories
+    pkg_candidates: List[Path] = []
+    root_pkg = repo_root / "package.json"
+    if root_pkg.is_file():
+        pkg_candidates.append(root_pkg)
+    seen_dirs = {repo_root.resolve()}
+    for sub in _FRONTEND_APP_SUBDIRS:
+        cand = repo_root / sub / "package.json"
+        if cand.is_file() and cand.parent.resolve() not in seen_dirs:
+            pkg_candidates.append(cand)
+            seen_dirs.add(cand.parent.resolve())
+    for child in sorted(repo_root.iterdir()):
+        if child.is_dir() and not _is_ignored_dir(child.name):
+            cand = child / "package.json"
+            if cand.is_file() and cand.parent.resolve() not in seen_dirs:
+                pkg_candidates.append(cand)
+                seen_dirs.add(cand.parent.resolve())
+
+    npm_bin = shutil.which("npm") or "npm"
+    for pkg_json in pkg_candidates:
+        pkg_dir = pkg_json.parent
+        rel_dir = "." if pkg_dir.resolve() == repo_root.resolve() else pkg_dir.relative_to(repo_root).as_posix()
+        report_name = (
+            "frontend-test-report.json"
+            if rel_dir in (".", "frontend") and len(pkg_candidates) == 1
+            else (
+                "frontend-test-report.json"
+                if rel_dir == "."
+                else f"frontend-{re.sub(r'[^a-zA-Z0-9_-]+', '-', rel_dir)}-test-report.json"
+            )
+        )
         try:
             pkg = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(pkg.get("scripts"), dict) and "test" in pkg["scripts"]:
-                npm_bin = shutil.which("npm") or "npm"
-                cmd = [npm_bin, "run", "test", "--", "--run"] if "vitest" in str(pkg["scripts"]["test"]).lower() else [npm_bin, "run", "test"]
-                proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, timeout=600)  # noqa: S603
+                test_script = str(pkg["scripts"]["test"])
+                cmd = (
+                    [npm_bin, "run", "test", "--", "--run"]
+                    if ("vitest" in test_script.lower() and "--run" not in test_script.lower() and "vitest run" not in test_script.lower())
+                    else [npm_bin, "run", "test"]
+                )
+                proc = subprocess.run(cmd, cwd=pkg_dir, capture_output=True, text=True, timeout=600)  # noqa: S603
                 fe_report = {
                     "runner": "npm_test",
+                    "package_dir": rel_dir,
                     "command": " ".join(cmd),
                     "returncode": proc.returncode,
                     "passed": proc.returncode == 0,
                 }
-                (artifacts_dir / "frontend-test-report.json").write_text(json.dumps(fe_report, indent=2), encoding="utf-8")
-                runs.append({**fe_report, "report": "artifacts/frontend-test-report.json", "output_tail": (proc.stdout + "\n" + proc.stderr).strip()[-800:]})
+                (artifacts_dir / report_name).write_text(json.dumps(fe_report, indent=2), encoding="utf-8")
+                runs.append({
+                    **fe_report,
+                    "report": f"artifacts/{report_name}",
+                    "output_tail": (proc.stdout + "\n" + proc.stderr).strip()[-800:],
+                })
         except (json.JSONDecodeError, OSError, subprocess.SubprocessError) as exc:
-            runs.append({"runner": "npm_test", "passed": False, "error": str(exc)})
+            runs.append({"runner": "npm_test", "package_dir": rel_dir, "passed": False, "error": str(exc)})
 
     # 3. AI Agent evaluation runner (`evals/run_eval.py`) for AI Agent / Hybrid workloads
     eval_runner = repo_root / "evals" / "run_eval.py"
@@ -647,8 +705,62 @@ def run_local_test_and_eval_suites(repo_root: Path, workload_type: str = "hybrid
     }
 
 
+def _strip_comments_and_echo_lines(text: str) -> str:
+    """Remove YAML/shell comment lines and no-op `echo`/`printf` statements before checking real invocations."""
+    kept: List[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        # Strip whole-line echo/printf statements (including YAML list item form `- "echo ..."` or `- 'echo ...'`)
+        unquoted = stripped.lstrip("- ").strip().strip("'\"")
+        if re.match(r"^(echo|printf)\b", unquoted, re.IGNORECASE):
+            continue
+        # Strip inline `echo ...` clauses inside `-c '...'` single-line commands
+        cleaned = re.sub(r"""\b(?:echo|printf)\s+(?:"[^"]*"|'[^']*'|[^;&|\n]+)""", "", raw_line, flags=re.IGNORECASE)
+        kept.append(cleaned)
+    return "\n".join(kept)
+
+
+def audit_gcloudignore(repo_root: Path) -> List[str]:
+    """Check `.gcloudignore` for patterns that break Cloud Build HITL SHA-256, config tests, or spec sync."""
+    gi_path = repo_root / ".gcloudignore"
+    if not gi_path.is_file():
+        return []
+    errors: List[str] = []
+    specs_ignored = False
+    env_example_ignored = False
+    for raw in gi_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        pat = line[1:].strip() if negated else line
+        norm = pat.lstrip("/").rstrip("/")
+
+        if norm in ("specs", "specs/*", "specs/**"):
+            specs_ignored = not negated
+        if norm in (".env.example", ".env.*", ".env*", "*.env.example"):
+            if negated and norm == ".env.example":
+                env_example_ignored = False
+            elif not negated:
+                env_example_ignored = True
+
+    if specs_ignored:
+        errors.append(
+            ".gcloudignore excludes 'specs/' (breaks Cloud Build HITL SHA-256 verification and POST /v1/specs/sync; "
+            "exclude 'specs/' in .dockerignore instead)."
+        )
+    if env_example_ignored:
+        errors.append(
+            ".gcloudignore excludes '.env.example' (e.g. via '.env.*' without '!.env.example'), "
+            "which breaks configuration unit tests in Cloud Build."
+        )
+    return errors
+
+
 def audit_cloudbuild_yaml(repo_root: Path, workload_type: str = "hybrid") -> Dict[str, Any]:
-    """Verify `cloudbuild.yaml` enforces SLSA L3, Cloud Logging, real tests/evals, cryptographic HITL, and real spec sync."""
+    """Verify `cloudbuild.yaml` and `.gcloudignore` enforce SLSA L3, Cloud Logging, real tests/evals, HITL, and spec sync."""
     cb_path = repo_root / "cloudbuild.yaml"
     if not cb_path.exists():
         return {
@@ -659,40 +771,57 @@ def audit_cloudbuild_yaml(repo_root: Path, workload_type: str = "hybrid") -> Dic
         }
 
     text = cb_path.read_text(encoding="utf-8", errors="ignore")
+    active_text = _strip_comments_and_echo_lines(text)
     errors: List[str] = []
     warnings: List[str] = []
 
-    if not re.search(r"requestedVerifyOption\s*:\s*VERIFIED\b", text):
+    if not re.search(r"requestedVerifyOption\s*:\s*VERIFIED\b", active_text):
         errors.append("cloudbuild.yaml missing SLSA Level 3 provenance option: `requestedVerifyOption: VERIFIED`.")
 
-    if re.search(r"logging\s*:\s*LEGACY\b", text):
+    if re.search(r"logging\s*:\s*LEGACY\b", active_text):
         errors.append("cloudbuild.yaml uses prohibited `logging: LEGACY`; require `logging: CLOUD_LOGGING_ONLY`.")
     elif not (
-        re.search(r"logging\s*:\s*CLOUD_LOGGING_ONLY\b", text)
-        or re.search(r"defaultLogsBucketBehavior\s*:\s*REGIONAL_USER_OWNED_BUCKET\b", text)
+        re.search(r"logging\s*:\s*CLOUD_LOGGING_ONLY\b", active_text)
+        or re.search(r"defaultLogsBucketBehavior\s*:\s*REGIONAL_USER_OWNED_BUCKET\b", active_text)
     ):
         errors.append("cloudbuild.yaml missing `logging: CLOUD_LOGGING_ONLY` (or `defaultLogsBucketBehavior: REGIONAL_USER_OWNED_BUCKET`).")
 
-    if not re.search(r"\b(pytest|vitest|npm\s+(run\s+)?test|go\s+test|cargo\s+test|mvn\s+test)\b", text):
+    if not re.search(r"\b(pytest|vitest|npm\s+(run\s+)?test|go\s+test|cargo\s+test|mvn\s+test)\b", active_text):
         errors.append("cloudbuild.yaml does not invoke any automated test suite (`pytest`, `vitest`, `npm run test`, etc.).")
 
-    if workload_type != "regular" and not re.search(r"(evals/|agents-cli\s+eval|run_eval\.py)", text):
+    if workload_type != "regular" and not re.search(r"(evals/|agents-cli\s+eval|run_eval\.py)", active_text):
         errors.append("AI Agent / Hybrid cloudbuild.yaml missing agent evaluation step (`evals/run_eval.py` or `agents-cli eval`).")
 
-    # Detect stubbed HITL gate check (checking non-empty env var without calling --verify-hitl-gate or /v1/hitl/)
+    # Detect stubbed HITL gate check (checking non-empty env var or echo without calling --verify-hitl-gate or /v1/hitl/)
     has_hitl_mention = bool(re.search(r"hitl", text, re.IGNORECASE))
-    has_real_hitl_verify = bool(re.search(r"(--verify-hitl-gate|/v1/hitl/(status|verify))", text))
+    has_real_hitl_verify = bool(
+        re.search(r"(--verify-hitl-gate|(?:curl|urllib|httpx|requests)\b[^\n]*/v1/hitl/(?:status|verify))", active_text)
+    )
     if has_hitl_mention and not has_real_hitl_verify:
         errors.append("cloudbuild.yaml HITL gate step is stubbed (must run `validate_sdlc_gate.py --verify-hitl-gate` or query `/v1/hitl/status`).")
 
-    # Detect stubbed Spanner spec sync (mentioning sync/specs without calling /v1/specs/sync or sync-specs.sh)
-    has_sync_mention = bool(re.search(r"(sync[-_ ]?specs|spanner[-_ ]?sync)", text, re.IGNORECASE))
-    has_real_spec_sync = bool(re.search(r"(/v1/specs/sync|sync-specs\.sh)", text))
+    # Detect stubbed Spanner spec sync (ignoring comments and `echo` lines; require actual script/HTTP invocation)
+    has_sync_mention = bool(re.search(r"(sync[-_ ]?specs|spanner[-_ ]?sync|/v1/specs/sync)", text, re.IGNORECASE))
+    has_real_spec_sync = bool(
+        re.search(r"\bsync-specs\.sh\b", active_text)
+        or (
+            "/v1/specs/sync" in active_text
+            and re.search(r"\b(curl|urllib\.request|httpx|requests\.post|POST)\b", active_text)
+        )
+    )
     if has_sync_mention and not has_real_spec_sync:
-        errors.append("cloudbuild.yaml spec-sync step is stubbed (must POST to `/v1/specs/sync` or invoke `sync-specs.sh`).")
+        errors.append(
+            "cloudbuild.yaml spec-sync step is stubbed (ignoring echo/comments, no real HTTP POST to `/v1/specs/sync` or `sync-specs.sh` invocation found)."
+        )
 
-    if not re.search(r"(ruff|mypy|semgrep|trivy|cm\s+find|codemender)", text, re.IGNORECASE):
+    errors.extend(audit_gcloudignore(repo_root))
+
+    if not re.search(r"(ruff|mypy|semgrep|trivy|cm\s+find|codemender)", active_text, re.IGNORECASE):
         warnings.append("cloudbuild.yaml has no SAST / static security linter step (CodeMender `cm find` or `ruff --select S` / `trivy`).")
+    if not re.search(r"(list-vulnerabilities|trivy\s+image|grype|artifact.*vulnerabilit)", active_text, re.IGNORECASE):
+        warnings.append("cloudbuild.yaml has no Artifact Analysis CVE vulnerability scan step (`gcloud artifacts docker images list-vulnerabilities`).")
+    if not re.search(r"(/healthz|/health\b)", active_text):
+        warnings.append("cloudbuild.yaml has no post-deploy live `/healthz` smoke test step.")
 
     return {
         "exists": True,
@@ -875,11 +1004,8 @@ def validate_operation(repo_root: Path, *, run_tests: bool = False) -> Dict[str,
     no_waf_conflicts = True
     if scan_waf_saif is not None:
         project_files = [
-            p for p in repo_root.rglob("*")
-            if p.is_file()
-            and "_agents" not in p.parts
-            and ".git" not in p.parts
-            and p.suffix in (".md", ".py", ".tf", ".yaml", ".yml")
+            p for p in _iter_repo_files(repo_root)
+            if p.suffix in (".md", ".py", ".tf", ".yaml", ".yml")
         ]
         combined = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in sorted(project_files))
         passed_ws, warnings_ws, errors_ws = scan_waf_saif(combined, workload_type=ws_workload_type)
@@ -946,8 +1072,9 @@ def validate_operation(repo_root: Path, *, run_tests: bool = False) -> Dict[str,
         "gate_reminders": [
             "Verify CodeMender SAST (cm find, cm verify, cm fix) shows zero unaddressed High/Critical vulnerabilities.",
             "Verify chained Google Cloud WAF [& SAIF] audit (validate_waf_saif.py) shows zero conflicts.",
-            "Verify real Unit Tests, PBT (`hypothesis`/`fast-check`), and Agent Evals passed with reports under `artifacts/`.",
-            "Verify non-stubbed `cloudbuild.yaml` (`requestedVerifyOption: VERIFIED`, `logging: CLOUD_LOGGING_ONLY`, real HITL & `/v1/specs/sync`) — NEVER bypass via `gcloud builds submit --tag`.",
+            "Verify real Unit Tests, PBT (`hypothesis`/`fast-check`), and Agent Evals passed with reports under `artifacts/` (add `artifacts/` to `.gitignore` so test reports never dirty `working_tree_clean`).",
+            "Verify non-stubbed `cloudbuild.yaml` (`requestedVerifyOption: VERIFIED`, `logging: CLOUD_LOGGING_ONLY`, real HITL & `/v1/specs/sync`, starter template at `_agents/skills/ai_sdlc/examples/cloudbuild.app-template.yaml`) — NEVER bypass via `gcloud builds submit --tag`.",
+            "Verify `.gcloudignore` keeps `specs/` and `.env.example` (`!.env.example`) available to Cloud Build while `.dockerignore` excludes them from container images.",
             "Verify clean Git working tree on target branch (PR-only merge to `main`/`prod`).",
             "Execute Cloud Build (`gcloud builds submit --config=cloudbuild.yaml`) & Terraform Infra Manager deploy, live `/healthz` smoke test, and Speed-1 Spanner spec sync.",
         ],
