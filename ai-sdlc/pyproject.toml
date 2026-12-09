@@ -6,7 +6,6 @@ build-backend = "hatchling.build"
 name = "enterprise-ai-sdlc-toolkit"
 version = "1.0.0"
 description = "Redeployable Enterprise AI-SDLC Toolkit: Lean Core Rules + Cloud Spanner SdlcGraph + 4 ADK 2.0 Agents (All Gemini 4) + Air-Gapped gVisor Sandboxes + Cloud Build CI/CD + Agent Registry v1"
-readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.9.0",
