@@ -1,6 +1,8 @@
-# Redeployable Enterprise AI-SDLC Toolkit (`ai-sdlc/`)
+# Redeployable Enterprise AI-SDLC Toolkit — Operator & Developer Runbook (`ai-sdlc/`)
 
-A self-contained, industry-agnostic, region-parameterized **AI-Driven Software Development Lifecycle (AI-SDLC)** platform designed to be deployed into **any brand-new or existing customer Google Cloud project** via **Google Cloud Build** and **Terraform Infrastructure Manager**, governed by **Cloud Spanner Enterprise (`SdlcGraph`)**, powered by **4 ADK 2.0 agents (All Gemini 4)** on **`agent_runtime`**, and wired into **4 developer IDEs** in one command.
+Step-by-step deployment, developer onboarding, skill activation, and customer application CI/CD wiring runbook for the **Enterprise AI-SDLC Toolkit**.
+
+> For full architecture overview, **10 Skills Catalog**, **10 Unified MCP Tools**, **ADK 2.0 Agents (Orchestrator + 4 Specialists)**, and complete `.env` parameter reference, see **[`../README.md`](../README.md)**.
 
 ---
 
@@ -29,14 +31,14 @@ Optionally customize pre-bootstrap policies & org catalog before deploying:
 - [`config/customer_seed/custom_policies/`](./config/customer_seed/custom_policies/README.md)
 - [`config/customer_seed/org_catalog/`](./config/customer_seed/org_catalog/README.md)
 
-### Step B — Dry-Run Validation & Live Non-Prod Deployment
-`scripts/deploy.sh` automatically bootstraps a **brand-new GCP project** (enables all 22 required APIs, materializes IAP/Vertex/Agent Registry service identities, creates the Artifact Registry repo, sets up the Infrastructure Manager runner SA with least-privilege IAM, submits `ci/cloudbuild.toolkit.yaml`, applies Terraform Infrastructure Manager, applies Spanner DDL `01`–`03`, uploads per-persona MCP secrets, runs `spanner_sync.py`, and executes live `/health` smoke checks):
+### Step B — Dry-Run Validation & Live Deployment
+`scripts/deploy.sh` automatically bootstraps a **brand-new GCP project** (enables all 23 required APIs, materializes IAP/Vertex/Agent Registry service identities, creates the Artifact Registry repo, provisions `roles/monitoring.metricWriter` + least-privilege IAM, submits `ci/cloudbuild.toolkit.yaml`, applies Terraform Infrastructure Manager, applies Spanner DDL `01`–`06` including multi-branch tracking & `AuditJobs` LRO, uploads per-persona MCP secrets, runs `spanner_sync.py`, signs & publishes all 10 KMS-signed skills, deploys ADK 2.0 `agent_runtime` with `ContextCacheConfig`, and executes live `/health` + `/mcp` smoke checks):
 
 ```bash
 # 1. Dry-run preflight (validates .env, customer_seed, 10 skills & prints Cloud Build command):
 ./scripts/deploy.sh --env nonprod --dry-run
 
-# 2. Live Non-Prod bootstrap & deployment (automatically enables APIs on brand-new projects):
+# 2. Live Non-Prod bootstrap & deployment:
 ./scripts/deploy.sh --env nonprod
 
 # 3. Promote verified release to Production (strictly via reviewed PR to `prod` branch):
@@ -50,24 +52,18 @@ Optionally customize pre-bootstrap policies & org catalog before deploying:
 Everyday developers do **not** run `deploy.sh`, do **not** need `.env`, and do **not** need Terraform, Spanner, or GCP admin permissions.
 
 ### One-Time Platform Admin Prerequisite
-1. Add the developer's Google account or Google Group (e.g., `group:engineering@your-org.com`) to `IAP_ALLOWED_PRINCIPALS` in `.env` and run `./scripts/deploy.sh` (grants least-privilege `roles/run.invoker` only).
-2. Share these 3 non-secret values with your developers:
-   - **`PROJECT_ID`** (e.g., `<YOUR_GCP_PROJECT>`)
-   - **`REGION`** (e.g., `asia-southeast1`)
-   - **`LIVE_MCP_URL`** (e.g., `https://<YOUR_MIDDLEWARE_SERVICE_URL>/mcp`)
+1. Add the developer's Google account or Google Group (e.g., `group:engineering@your-org.com`) to `IAP_ALLOWED_PRINCIPALS` in `.env` and run `./scripts/deploy.sh` (grants least-privilege `roles/run.invoker` + `roles/iap.httpsResourceAccessor` on the HITL Approval UI).
+2. Share **`LIVE_MCP_URL`** (`https://<YOUR_MIDDLEWARE_SERVICE_URL>/mcp`) with developers.
 
 ### Fresh Laptop Prerequisites
-Install on the developer's laptop (macOS / Linux / WSL2):
-- `git`
-- `python3` (`>= 3.11`)
-- Google Cloud SDK (`gcloud` CLI)
+- `git`, `python3` (`>= 3.11`), and `gcloud` CLI *(not required for `--lite` offline mode)*.
 
 ---
 
 ### Choose Your Developer Onboarding Path
 
-#### Path A — Global Workstation Setup (`--scope user`, Recommended for Fresh Laptops)
-Installs rules, 10 skills, non-destructive `AGENTS.md`, auto-registered fail-closed `PreToolUse` hooks, and the `/mcp` endpoint **once globally** so every repository opened on the laptop inherits them automatically:
+#### Path A — Global Workstation Setup (`--scope user`, Recommended for All Repos)
+Installs rules, all **10 consolidated skills** (including bundled `cloudbuild.app-template.yaml`), non-destructive `AGENTS.md`, auto-registered fail-closed `PreToolUse` hooks (`policy_guard.py`), and the zero-proxy OIDC MCP bridge (`mcp_oidc_bridge.py`) **once globally** so every repository opened on the laptop inherits them automatically:
 
 ```bash
 # 1. Sign in with your corporate Google account
@@ -77,55 +73,32 @@ gcloud auth login
 git clone https://github.com/pantana-na/ai-sdlc.git
 cd ai-sdlc/ai-sdlc
 
-# 3. Wire all 4 IDEs globally using the LIVE_MCP_URL shared by your Platform Admin,
-#    and verify live auth + /health + all 9 MCP tools immediately:
+# 3. Wire all 4 IDEs globally and verify live auth + /health + all 10 MCP tools:
 ./scripts/wire-ide.sh \
   --scope user \
   --ide all \
   --mcp-url "https://<YOUR_MIDDLEWARE_SERVICE_URL>/mcp" \
   --verify
 ```
-*(Or wire a single IDE by passing `--ide antigravity`, `--ide claude`, `--ide copilot`, or `--ide codex`.)*
+*(Or wire a single IDE with `--ide antigravity`, `--ide claude`, `--ide copilot`, or `--ide codex`. Pass `--use-proxy` only if you prefer a manual `gcloud run services proxy` tunnel on `http://127.0.0.1:8080/mcp`.)*
 
-> **Using the Local Authenticated Cloud Run Proxy (`--use-proxy`):**
-> Because Cloud Run enforces `--no-allow-unauthenticated` (Zero Trust, zero `allUsers`), if your IDE does not inject Google OIDC headers natively, run Google Cloud's local authenticated tunnel in a terminal and wire with `--use-proxy`:
-> ```bash
-> # Terminal 1 — start local OIDC-authenticated tunnel (auto-refreshes tokens, zero static keys):
-> gcloud run services proxy ai-sdlc-mcp-middleware-nonprod \
->   --project=<YOUR_GCP_PROJECT> \
->   --region=<YOUR_GCP_REGION> \
->   --port=8080
->
-> # Terminal 2 — point your IDEs to http://127.0.0.1:8080/mcp and verify:
-> ./scripts/wire-ide.sh --scope user --ide all --use-proxy --verify
-> ```
-
-#### Path B — Pre-Wired Team Repository (`--scope repo`, Zero Setup for Individual Devs)
-A Tech Lead runs `--scope repo` **once** against an application repository and commits the generated IDE files (`.antigravity/`, `.claude/`, `.mcp.json`, `.vscode/`, `.codex/`, `_agents/`, `.ai-sdlc/hooks/`, `AGENTS.md`):
+#### Path B — Pre-Wired Team Repository (`--scope repo`)
+A Tech Lead runs `--scope repo` **once** against an application repository and commits the generated IDE config files (`.claude/`, `.mcp.json`, `.vscode/`, `.codex/`, `_agents/plugins/ai-sdlc/`, `_agents/hooks.json`, `AGENTS.md`):
 
 ```bash
-# Tech Lead runs once on the app repo (merges into existing AGENTS.md, MCP servers & hooks safely):
 ./scripts/wire-ide.sh \
   --scope repo \
   --target-dir /path/to/your-app-repo \
   --ide all \
-  --use-proxy
+  --mcp-url "https://<YOUR_MIDDLEWARE_SERVICE_URL>/mcp"
 git -C /path/to/your-app-repo add . && git -C /path/to/your-app-repo commit -m "chore: wire AI-SDLC IDE governance & Unified MCP"
 ```
-Every other developer on a fresh laptop then **only** runs:
-```bash
-gcloud auth login
-git clone <your-app-repo>
-gcloud run services proxy ai-sdlc-mcp-middleware-nonprod \
-  --project=<YOUR_GCP_PROJECT> --region=<YOUR_GCP_REGION> --port=8080
-```
-Open the repo in **Antigravity, Claude Code, VS Code/Copilot, or OpenAI Codex** — rules, skills, `PreToolUse` hooks, and `/mcp` are active immediately.
+Teammates simply run `gcloud auth login`, clone the app repo, and open it in Antigravity, Claude Code, VS Code/Copilot, or Codex — the zero-proxy `mcp_oidc_bridge.py` handles OIDC automatically.
 
 #### Path C — Platform Admin Auto-Discovery & Remote KMS-Verified Pull (`--from-hub`)
-If you ran `deploy.sh` locally (so `scripts/ide-wiring.json` exists), omit `--mcp-url` and pass `--env nonprod|prod` to auto-discover the live Cloud Run URL automatically:
+If you ran `deploy.sh` locally (so `scripts/ide-wiring.json` exists), omit `--mcp-url` and pass `--env nonprod|prod`:
 ```bash
-# Auto-discover live Cloud Run URL from ide-wiring.json + gcloud:
-./scripts/wire-ide.sh --scope user --ide all --env nonprod --verify
+./scripts/wire-ide.sh --scope user --ide all --env nonprod --upgrade --verify
 
 # Remote pull + fail-closed Cloud KMS ECDSA P-256 signature verification:
 ./scripts/wire-ide.sh --scope repo --target-dir /path/to/your-project-repo --env nonprod \
@@ -133,16 +106,32 @@ If you ran `deploy.sh` locally (so `scripts/ide-wiring.json` exists), omit `--mc
 ```
 
 #### Path D — Offline IDE-Only Mode (`--lite`, \$0 Cloud / No `gcloud` Required)
-Want to use the 3-Phase AI-SDLC, 10 consolidated skills, local WAF/SAIF fallback baseline (`LOCAL_FALLBACK_DEGRADED`), slim `specs/` scaffolding, `validate_sdlc_gate.py --profile lite`, local `ask_question` phase gates, and fail-closed `policy_guard.py` hooks without deploying any GCP infrastructure?
+Uses the 3-Phase AI-SDLC, all 10 skills, local WAF/SAIF fallback (`LOCAL_FALLBACK_DEGRADED`), `validate_sdlc_gate.py --profile lite`, local `ask_question` gates, and `policy_guard.py` hooks with zero GCP dependencies:
 ```bash
-# Repo-scoped offline IDE wiring (pure Python stdlib — no .venv, no gcloud):
-./scripts/wire-ide.sh --lite --scope repo --target-dir /path/to/your-app-repo --ide all --verify
-
-# Or global workstation offline wiring:
 ./scripts/wire-ide.sh --lite --scope user --ide all --verify
+# Or per-repo:
+./scripts/wire-ide.sh --lite --scope repo --target-dir /path/to/your-app-repo --ide all --verify
 ```
 
 ---
+
+### Activating the `ai-sdlc` Master Skill & Daily Workflow
+Once wired, open **any** project in your IDE and start with a prompt such as:
+- **Greenfield:** *"Use the `ai-sdlc` skill to design and build `<your app>` starting from Phase 1."*
+- **Brownfield:** *"Activate `ai-sdlc` to baseline this repo (`specs/baseline/`), check blast radius & findings, and implement `<feature>`."*
+- **Raw Discovery Docs:** *"Run `requirements-discovery` on these stakeholder notes/PDFs, then hand off to `ai-sdlc` Phase 1."*
+
+Key mechanical commands enforced by `ai-sdlc`:
+```bash
+# Scaffold slim specs/ & docs/ (add artifacts/ to .gitignore)
+python3 ~/.gemini/config/skills/ai_sdlc/scripts/validate_sdlc_gate.py --init
+
+# Phase 2 Pre-Operation gate (runs pytest, subfolder npm run test, evals/run_eval.py -> artifacts/)
+python3 ~/.gemini/config/skills/ai_sdlc/scripts/validate_sdlc_gate.py --phase execution --run-tests --strict
+
+# Phase 3 Pre-Deploy gate (audits SAST, test evidence, .gcloudignore & non-stubbed cloudbuild.yaml)
+python3 ~/.gemini/config/skills/ai_sdlc/scripts/validate_sdlc_gate.py --phase operation --strict
+```
 
 ### What `wire-ide.sh` Configures (Non-Destructive & Reversible)
 
@@ -153,32 +142,19 @@ Want to use the 3-Phase AI-SDLC, 10 consolidated skills, local WAF/SAIF fallback
 | **VS Code / GitHub Copilot** | `.vscode/mcp.json` + `.vscode/ai-sdlc-hooks.json` | `~/.config/Code/User/mcp.json` + `ai-sdlc-hooks.json` |
 | **OpenAI Codex** | `.codex/mcp_config.json` + `.codex/hooks.json` | `~/.codex/mcp_config.json` + `hooks.json` |
 
-- **Zero-Proxy Automatic OIDC (`mcp_oidc_bridge.py`):** When wiring an HTTPS Cloud Run `/mcp` URL (`--transport auto`, the default), `wire-ide.sh` registers a zero-dependency Stdio-to-HTTP OIDC bridge (`mcp_oidc_bridge.py`) that auto-refreshes `gcloud auth print-identity-token` on every call—no manual `gcloud run services proxy` terminal required! (Pass `--use-proxy` if you prefer `http://127.0.0.1:8080/mcp`.)
-- **Human CLI Helpers Auto-Installed:** `wire-ide.sh` also installs `hitl-approve.sh` (1-line externalized HITL gate approval for humans; blocked from agent execution in `policy_guard.py`) and `sync-specs.sh` (lightweight `POST /v1/specs/sync` uploader) into `.ai-sdlc/scripts/` (`--scope repo`) or `~/.gemini/config/scripts/` (`--scope user`).
-
-- **Non-Destructive Merge:** Preserves all existing user MCP servers, existing user hooks, and existing `AGENTS.md` content (uses a delimited `<!-- BEGIN AI-SDLC MANAGED -->` block).
-- **Upgrade (Prunes Retired Skills Safely):**
-  ```bash
-  git pull && ./scripts/wire-ide.sh --scope user --ide all --mcp-url "https://<LIVE_MW_URL>/mcp" --upgrade --verify
-  ```
-- **Uninstall (Reverses Only Toolkit-Managed Entries):**
-  ```bash
-  ./scripts/wire-ide.sh --scope user --uninstall
-  # Or for a wired repo:
-  ./scripts/wire-ide.sh --scope repo --target-dir /path/to/your-app-repo --uninstall
-  ```
+- **Human CLI Helpers Auto-Installed:** Installs `hitl-approve.sh` (human-only HITL approval; blocked from agents by `policy_guard.py`) and `sync-specs.sh` (`POST /v1/specs/sync`) into `.ai-sdlc/scripts/` (`repo`) or `~/.gemini/config/scripts/` (`user`).
+- **Upgrade:** `git pull && ./scripts/wire-ide.sh --scope user --ide all --mcp-url "https://<LIVE_MW_URL>/mcp" --upgrade --verify`
+- **Uninstall:** `./scripts/wire-ide.sh --scope user --uninstall` *(or `--scope repo --target-dir <DIR> --uninstall`)*
 
 ### Manual Connectivity Verification (Optional `curl` Check)
 ```bash
 export LIVE_MW_URL="https://<YOUR_MIDDLEWARE_SERVICE_URL>"
-
-# 1. Verify /health directly via Cloud Run Zero-Trust IAM (user account token):
 TOKEN="$(gcloud auth print-identity-token)"
+
+# 1. Verify /health (Cloud Run Zero-Trust IAM):
 curl -fsS -H "Authorization: Bearer ${TOKEN}" "${LIVE_MW_URL}/health"
 
-# 2. Verify all 9 Unified MCP tools are discoverable:
-#    Note: Cloud Run IAM consumes Authorization when it contains a Google OIDC token,
-#    so direct HTTPS curl passes X-Serverless-Authorization (for Cloud Run IAM) + Authorization (for app auth):
+# 2. Verify all 10 Unified MCP tools (including get_audit_job_status):
 curl -fsS -X POST "${LIVE_MW_URL}/mcp" \
   -H "X-Serverless-Authorization: Bearer ${TOKEN}" \
   -H "Authorization: Bearer ide-session-verified-token" \
@@ -191,27 +167,20 @@ curl -s -o /dev/null -w "Unauthenticated HTTP %{http_code}\n" "${LIVE_MW_URL}/mc
 
 ---
 
-## 4. Wiring Customer Application Repos (Multi-Repo `specs/` Sync & HITL Phase Gates)
-1. **Drop In Canonical 10-Stage CI Template:** Copy [`ci/cloudbuild.app-template.yaml`](./ci/cloudbuild.app-template.yaml) (also bundled in `~/.gemini/config/skills/ai_sdlc/examples/cloudbuild.app-template.yaml`) to your customer GitHub or GitLab repository root as `cloudbuild.yaml` and wire PR (`_DRY_RUN_PR=true`) + `main` (`_DRY_RUN_PR=false`) Cloud Build 2nd Gen triggers:
+## 4. Wiring Customer Application Repos (10-Stage Cloud Build, Multi-Repo Sync & HITL)
+1. **Drop In Canonical 10-Stage CI Template:** Copy [`ci/cloudbuild.app-template.yaml`](./ci/cloudbuild.app-template.yaml) (also bundled at `~/.gemini/config/skills/ai_sdlc/examples/cloudbuild.app-template.yaml`, top-level `timeout: "2400s"`, SLSA L3 `requestedVerifyOption: VERIFIED`, `logging: CLOUD_LOGGING_ONLY`) to your app repo root as `cloudbuild.yaml` and wire PR (`_DRY_RUN_PR=true`) + `main` (`_DRY_RUN_PR=false`) Cloud Build 2nd Gen triggers:
    - **Steps 1 / 1b / 1c:** SDD structural gate (`validate_sdlc_gate.py --phase execution --strict`), Python `ruff` + `mypy` + `pytest` (Unit + Hypothesis PBT), Frontend `npm ci` + `typecheck` + `test` (Vitest + `fast-check` PBT) + `build`, and AI Agent eval gate (`evals/run_eval.py` / `agents-cli eval`).
-   - **Step 2:** CodeMender SAST gate (`cm find` or `SAST_MODE=FALLBACK_STATIC` via Ruff Bandit `--select S`).
+   - **Step 2 (`timeout: "1800s"`):** CodeMender SAST gate (`cm find` or `SAST_MODE=FALLBACK_STATIC` via Ruff Bandit `--select S`).
    - **Steps 3a / 3b:** Container build & push (`gcr.io/cloud-builders/docker`), digest pinning (`@sha256:...`), and Artifact Analysis CVE vulnerability scan (`google-cloud-cli:slim`).
    - **Step 4:** Cryptographic Externalized HITL Gate SHA-256 verification (via `iamcredentials.googleapis.com:generateIdToken` + bundled `PY_BIN`; mandatory `GATE_3_PROD_DEPLOY` on `prod` with four-eyes in `sovereign`/`prod`).
    - **Steps 5 / 6:** Terraform/Direct-IAP-preserving Cloud Run deploy (`gcloud run services update` + `--to-latest`) and Zero-Trust `/health` + Direct IAP `HTTP 302` / `Ready=True` smoke check with automatic traffic rollback.
-   - **Step 7 (Zero Spanner IAM):** OIDC-authenticated `POST ${_MIDDLEWARE_URL}/v1/specs/sync` populating multi-repo/multi-branch `Specs`, `Apis`, `ServiceCallsApi`, `ServiceDependsOnService`, `AdrGovernsApi`, `ReqAppliesToService`, `ReqAppliesToApi`, `DocumentChunks` (+ `docs/`), `ChunkEntityMentions`, and content-hash-cached 768-dim embeddings.
+   - **Step 7 (Zero Spanner IAM):** OIDC-authenticated `POST ${_MIDDLEWARE_URL}/v1/specs/sync` populating multi-repo/multi-branch `Specs`, `Owners` (`owner_email` upgrade), `Apis`, `ServiceCallsApi`, `ServiceDependsOnService`, `AdrGovernsApi`, `ReqAppliesToService`, `ReqAppliesToApi`, `DocumentChunks` (+ `docs/`), `ChunkEntityMentions`, and content-hash-cached 768-dim embeddings.
    - **Required Cloud Build Worker SA IAM & APIs:** Enable `iamcredentials.googleapis.com` and `containerscanning.googleapis.com`; grant the Cloud Build SA `roles/iam.serviceAccountTokenCreator` (on itself for `generateIdToken`), `roles/run.developer`, `roles/containeranalysis.occurrences.viewer`, `roles/iam.serviceAccountUser` (scoped to the Cloud Run runtime SA), and `roles/run.invoker` on the `ai-sdlc` Unified MCP Middleware & HITL Gate services.
    - *(Tip for empty greenfield repos: initialize with a `README.md` on GitHub/GitLab so `main` exists as the protected default branch from day 0 before cutting `feat/*` branches. Keep `specs/` and `!.env.example` out of `.gcloudignore` and add `artifacts/` to `.gitignore`.)*
 2. **Human HITL Gate Approval (One-Click Browser SSO UI or 1-Line CLI):**
-   - `ai-sdlc-hitl-gate-<env>-ui` runs with **Direct Cloud Run IAP (`iap_enabled = true`)** and grants `roles/iap.httpsResourceAccessor` strictly to `IAP_ALLOWED_PRINCIPALS` (scale-to-zero \$0 idle), while `ai-sdlc-hitl-gate-<env>` serves Cloud Run IAM API/CLI traffic — both sharing Secret Manager `HITL_HMAC_SECRET` and Cloud Spanner `AuditEvents`.
-   - When the IDE agent opens `GATE_1_INCEPTION`, `GATE_2A_PRE_CODE`, `GATE_2_OPERATION`, or `GATE_3_PROD_DEPLOY` via MCP `open_phase_gate`, click the returned `approval_ui_url` directly in your browser (1-click Google Sign-In SSO) **or** run:
-     ```bash
-     ./scripts/hitl-approve.sh <PROPOSAL_ID> --reason "Reviewed SDD & WAF/SAIF compliance"
-     ```
-   - *(In `--lite` offline mode, no cloud HITL gate is used — human sign-off uses local IDE `ask_question` and `validate_sdlc_gate.py --profile lite`.)*
-   - Manual ad-hoc spec sync (optional outside CI):
-     ```bash
-     ./scripts/sync-specs.sh --repo org/my-service --middleware-url "https://<LIVE_MW_URL>"
-     ```
+   - `ai-sdlc-hitl-gate-<env>-ui` runs with **Direct Cloud Run IAP (`iap_enabled = true`)** and grants `roles/iap.httpsResourceAccessor` strictly to `IAP_ALLOWED_PRINCIPALS` (\$0 idle), while `ai-sdlc-hitl-gate-<env>` serves Cloud Run IAM API/CLI traffic — both sharing Secret Manager `HITL_HMAC_SECRET` and Cloud Spanner `AuditEvents` (and atomically promoting approved `Adrs.lifecycle_status` → `ACCEPTED`).
+   - Click the `approval_ui_url` returned by `open_phase_gate` in Chrome **or** run `./scripts/hitl-approve.sh <PROPOSAL_ID> --reason "Reviewed SDD & WAF/SAIF compliance"`.
+   - Manual ad-hoc spec sync (optional outside CI): `./scripts/sync-specs.sh --repo org/my-service --middleware-url "https://<LIVE_MW_URL>" --include-docs`.
 
 ---
 
@@ -220,5 +189,6 @@ curl -s -o /dev/null -w "Unauthenticated HTTP %{http_code}\n" "${LIVE_MW_URL}/mc
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/pytest -v                         # 72 Deterministic Unit + Hypothesis PBT tests
 .venv/bin/ruff check .                      # Static quality check (0 errors)
+.venv/bin/python scripts/validate_skills_and_plugins.py
 ./scripts/verify_zero_residual.sh --env nonprod --project "${PROJECT_ID}" --region "${REGION}"
 ```
