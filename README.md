@@ -272,7 +272,20 @@ Never commit `ai-sdlc/.env` or place raw secrets inside it (secret variables hol
 | **Models & Budgets** | `MODEL_ORCHESTRATOR=gemini-4-hydrogen` (`LOW`), `MODEL_DEEP_REASONING=gemini-4-neon` (`HIGH`), `MODEL_CODING_TOOL=gemini-4-hydrogen` (`MEDIUM`), `MODEL_EVAL_JUDGE=gemini-4-hydrogen` (`LOW`), `MODEL_EMBEDDING=gemini-embedding-001`, `AGENT_MAX_STEPS=25`, `AGENT_MAX_FIX_ROUNDS=3`, `SANDBOX_EXEC_TIMEOUT_SEC=300` | Forwarded live to `agent_runtime` & `spanner_sync.py`. |
 | **Security & Runtime** | `INGRESS_PATTERN=1B`, `IAP_ALLOWED_PRINCIPALS=group:engineering@example.com`, `ENABLE_CMEK=false`, `COMPLIANCE_OVERLAYS=""`, `SPANNER_EDITION=ENTERPRISE`, `CLOUD_RUN_CPU=1`, `CLOUD_RUN_MEMORY=1Gi`, `MIDDLEWARE_CACHE_TTL_SEC=60`, `ENABLE_AGENT_AUTONOMOUS_CODER=true`, `ENABLE_AGENT_CODEMENDER=false`, `ENABLE_SPANNER_DUAL_PATH_WRITE=true`, `SECRET_NAME_HITL_HMAC=ai-sdlc-hitl-signing-key`, `COST_CENTER`, `OWNER_TEAM`, `ALERT_NOTIFICATION_CHANNEL` | `allUsers` / `allAuthenticatedUsers` strictly rejected; middleware enforces `min_instance_count >= 1` & `cpu_idle = false`; overlays: `pdpa,gdpr,hipaa,pci_dss,sox,iso27001`. |
 | **Env-Isolated Blocks** | `NONPROD_*` & `PROD_*`: `*_GCP_PROJECT`, `*_DEPLOYMENT_ID`, `*_SPANNER_INSTANCE`, `*_SPANNER_DATABASE`, `*_SPANNER_PU` (`100`/`1000`), `*_SPANNER_SEED_DEMO`, `*_MIN_INSTANCES`, `*_MAX_INSTANCES`, `*_REQUIRE_KMS_SIGNATURE`, `*_MIDDLEWARE_SERVICE_NAME`, `*_HITL_SERVICE_NAME`, `*_AGENT_RESOURCE_NAME` | Strictly validated against Non-Prod / Prod collision. |
-| **Org-Managed Extensions** | `ENABLE_VPC_SC`, `ENABLE_SANDBOX_ZERO_EGRESS`, `ENABLE_GKE_SANDBOX_ESCAPE_HATCH`, `SPANNER_SSD_TO_HDD_SPILL_DAYS`, `SPANNER_AUDIT_TTL_DAYS`, `MONTHLY_BUDGET_USD`, `*_PROVISIONED_THROUGHPUT_GSUS`, `SCM_*` / `GITHUB_REPO` / `SECRET_NAME_SCM_TOKEN` | Validated & rendered into config files; org-level IaC/billing/SCM triggers provisioned externally. |
+
+### Parameters Not Yet Ready (`[Pending / Org-Managed]`)
+These variables are validated by `config_schema.py` and rendered into downstream config files, but do **not** yet provision live GCP resources automatically:
+
+| Parameter(s) | Status | What Is Missing / Required |
+| :--- | :--- | :--- |
+| `INGRESS_PATTERN=1A` (full ALB) / `2` | **Partial (`1A`) / Pending (`2`)** | `1B` (Direct Cloud Run IAP/IAM) is live. `1A` currently configures Cloud Armor + internal LB ingress only (full Global ALB + serverless NEG pending); `2` (App OAuth2) is pending. |
+| `ENABLE_VPC_SC` | **Org-Managed** | Validated & auto-forced `true` in `sovereign`, but VPC-SC perimeters require Org-level Access Context Manager IAM outside project Terraform. |
+| `ENABLE_SANDBOX_ZERO_EGRESS` | **Pending** | Sovereign VPC + Cloud NAT allowlist-only egress Terraform module not yet provisioned. |
+| `ENABLE_GKE_SANDBOX_ESCAPE_HATCH` | **Pending** | ADR-04 GKE Autopilot escape-hatch Terraform module not yet provisioned. |
+| `SPANNER_SSD_TO_HDD_SPILL_DAYS`, `SPANNER_AUDIT_TTL_DAYS` | **Pending** | Still static (`30d` / `90 DAY`) in `01_sdlc_graph.sql` (and `30 DAY` on `AuditJobs` in `06_audit_jobs_lro.sql`). |
+| `MONTHLY_BUDGET_USD` | **Org-Managed** | Requires Org Billing Account ID to provision `google_billing_budget`. |
+| `NONPROD_PROVISIONED_THROUGHPUT_GSUS`, `PROD_PROVISIONED_THROUGHPUT_GSUS` | **Pending** | Currently PayGo (`0`); Vertex AI Provisioned Throughput reservation resource pending. |
+| `SCM_PROVIDER`, `SCM_CONNECTION_NAME`, `GITHUB_REPO`, `NONPROD_BRANCH`, `PROD_BRANCH`, `SECRET_NAME_SCM_TOKEN` | **Pending** | Rendered as metadata only; automated Cloud Build 2nd Gen trigger Terraform not wired yet (deploy via `deploy.sh` or external triggers). |
 
 ---
 
