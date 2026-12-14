@@ -138,6 +138,13 @@ resource "google_spanner_database_iam_member" "persona_toolbox_spanner_users" {
   member   = "serviceAccount:${google_service_account.mcp_persona_sa[each.key].email}"
 }
 
+resource "google_project_iam_member" "persona_toolbox_monitoring_writers" {
+  for_each = local.personas
+  project  = var.project_id
+  role     = "roles/monitoring.metricWriter"
+  member   = "serviceAccount:${google_service_account.mcp_persona_sa[each.key].email}"
+}
+
 # 4. Per-Secret Secret Manager Isolation (Bootstrapped with v1 by deploy.sh for clean first boot)
 data "google_secret_manager_secret" "persona_tools_yaml" {
   for_each  = local.personas

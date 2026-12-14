@@ -8,7 +8,7 @@
 #   2. Validates `config/customer_seed/` (`validate_seed.py`)
 #   3. Lints all 10 skills & renders 3 sliced persona MCP configs
 #   4. Bootstraps brand-new GCP project:
-#        - Enables all 22 required GCP Services & APIs
+#        - Enables all 23 required GCP Services & APIs
 #        - Materializes Google-managed service identities (IAP, Vertex AI, Agent Registry)
 #        - Creates regional Artifact Registry repository idempotently
 #        - Provisions Infrastructure Manager runner SA + least-privilege deployment IAM
@@ -102,6 +102,83 @@ if [[ "${DRY_RUN}" == "true" ]]; then
   exit 0
 fi
 
+# Atomically merge & apply project IAM bindings in a single get-iam-policy + set-iam-policy
+# round-trip with bounded backoff on HTTP 429 / ETag concurrency conflicts (avoids 36+ sequential
+# add-iam-policy-binding calls exhausting Cloud Resource Manager read quotas).
+apply_project_iam_bindings() {
+  local project_id="$1"
+  shift
+  local pairs=("$@")
+  if [[ ${#pairs[@]} -eq 0 ]]; then
+    return 0
+  fi
+
+  local tmp_in tmp_out attempt=1 max_attempts=5 sleep_sec=2
+  tmp_in="$(mktemp)"
+  tmp_out="$(mktemp)"
+  trap 'rm -f "${tmp_in}" "${tmp_out}"' RETURN
+
+  while (( attempt <= max_attempts )); do
+    if ! gcloud projects get-iam-policy "${project_id}" --format=json > "${tmp_in}"; then
+      if (( attempt == max_attempts )); then
+        echo "[ERROR] Failed to read IAM policy for ${project_id} after ${max_attempts} attempts" >&2
+        return 1
+      fi
+      echo "[WARN] get-iam-policy transient failure (attempt ${attempt}/${max_attempts}); retrying in ${sleep_sec}s..." >&2
+      sleep "${sleep_sec}"
+      sleep_sec=$(( sleep_sec * 2 ))
+      attempt=$(( attempt + 1 ))
+      continue
+    fi
+
+    local changed
+    changed="$("${PYTHON_BIN}" - "${tmp_in}" "${tmp_out}" "${pairs[@]}" <<'PY'
+import json, pathlib, sys
+
+in_path, out_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+pairs = [item.split("|", 1) for item in sys.argv[3:]]
+policy = json.loads(in_path.read_text(encoding="utf-8"))
+bindings = policy.setdefault("bindings", [])
+changed = False
+
+for member, role in pairs:
+    target = next(
+        (b for b in bindings if b.get("role") == role and not b.get("condition")),
+        None,
+    )
+    if target is None:
+        bindings.append({"role": role, "members": [member]})
+        changed = True
+    elif member not in target.get("members", []):
+        target.setdefault("members", []).append(member)
+        changed = True
+
+out_path.write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
+print("true" if changed else "false")
+PY
+)"
+
+    if [[ "${changed}" != "true" ]]; then
+      echo "  [OK] Project IAM policy already converged (${#pairs[@]} bindings verified)."
+      return 0
+    fi
+
+    if gcloud projects set-iam-policy "${project_id}" "${tmp_out}" --quiet >/dev/null; then
+      echo "  [OK] Applied batched project IAM policy (${#pairs[@]} bindings)."
+      return 0
+    fi
+
+    if (( attempt == max_attempts )); then
+      echo "[ERROR] Failed to apply batched IAM policy for ${project_id} after ${max_attempts} attempts" >&2
+      return 1
+    fi
+    echo "[WARN] set-iam-policy transient/ETag conflict (attempt ${attempt}/${max_attempts}); retrying in ${sleep_sec}s..." >&2
+    sleep "${sleep_sec}"
+    sleep_sec=$(( sleep_sec * 2 ))
+    attempt=$(( attempt + 1 ))
+  done
+}
+
 if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
   echo "[4/5] Bootstrapping GCP project '${PROJECT_ID}' (enabling ${#REQUIRED_APIS[@]} APIs in <=15 batches, service identities, AR repo & IAM)..."
   # GCP Service Usage API enforces a maximum batch size of 20 services per enable call.
@@ -109,6 +186,10 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
   for ((i=0; i<${#REQUIRED_APIS[@]}; i+=batch_size)); do
     gcloud services enable "${REQUIRED_APIS[@]:i:batch_size}" --project="${PROJECT_ID}"
   done
+
+  # Bill subsequent API quota (especially cloudresourcemanager) to the target project
+  # instead of the globally shared gcloud CLI OAuth client project (32555940559).
+  export CLOUDSDK_BILLING_QUOTA_PROJECT="${PROJECT_ID}"
 
   for svc_id in iap.googleapis.com aiplatform.googleapis.com agentregistry.googleapis.com; do
     gcloud beta services identity create --service="${svc_id}" --project="${PROJECT_ID}" >/dev/null 2>&1 || true
@@ -163,16 +244,6 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
       --project="${PROJECT_ID}" \
       --display-name="AI-SDLC Unified MCP Middleware (${ENV_NAME})"
   fi
-  for mw_role in \
-    roles/aiplatform.user \
-    roles/modelarmor.user \
-    roles/dlp.user \
-    roles/monitoring.metricWriter; do
-    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-      --member="serviceAccount:${MW_SA}" \
-      --role="${mw_role}" \
-      --condition=None >/dev/null
-  done
 
   # Bootstrap Agent Runtime SA idempotently so Vertex AI / Model Armor roles exist before deploy
   AGENT_SA="ai-sdlc-agent-${ENV_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
@@ -181,18 +252,6 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
       --project="${PROJECT_ID}" \
       --display-name="AI-SDLC ADK 2.0 Agent Runtime (${ENV_NAME})"
   fi
-  for ag_role in \
-    roles/aiplatform.user \
-    roles/modelarmor.user \
-    roles/dlp.user \
-    roles/logging.logWriter \
-    roles/monitoring.metricWriter \
-    roles/cloudtrace.agent; do
-    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-      --member="serviceAccount:${AGENT_SA}" \
-      --role="${ag_role}" \
-      --condition=None >/dev/null
-  done
 
   # Bootstrap Secret Manager secrets with initial version 1 BEFORE Cloud Run mounts them
   HITL_SECRET_BASE="$("${PYTHON_BIN}" -c "import json; print(json.load(open('${OUT_ROOT}/terraform/env/${ENV_NAME}.tfvars.json')).get('secret_name_hitl_hmac', 'ai-sdlc-hitl-signing-key'))")"
@@ -223,29 +282,6 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
     fi
   done
 
-  for role in \
-    roles/config.agent \
-    roles/artifactregistry.admin \
-    roles/run.admin \
-    roles/iap.admin \
-    roles/spanner.admin \
-    roles/secretmanager.admin \
-    roles/cloudkms.admin \
-    roles/iam.serviceAccountAdmin \
-    roles/iam.serviceAccountUser \
-    roles/resourcemanager.projectIamAdmin \
-    roles/dlp.admin \
-    roles/modelarmor.admin \
-    roles/monitoring.alertPolicyEditor \
-    roles/compute.securityAdmin \
-    roles/storage.admin \
-    roles/logging.logWriter; do
-    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-      --member="serviceAccount:${INFRA_SA}" \
-      --role="${role}" \
-      --condition=None >/dev/null
-  done
-
   PROJECT_NUM="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
   CB_SA="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
   for bucket in \
@@ -266,6 +302,43 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
       --member="serviceAccount:${INFRA_SA}" \
       --role="roles/storage.admin" >/dev/null
   done
+
+  IAM_BINDINGS=()
+  for mw_role in \
+    roles/aiplatform.user \
+    roles/modelarmor.user \
+    roles/dlp.user \
+    roles/monitoring.metricWriter; do
+    IAM_BINDINGS+=("serviceAccount:${MW_SA}|${mw_role}")
+  done
+  for ag_role in \
+    roles/aiplatform.user \
+    roles/modelarmor.user \
+    roles/dlp.user \
+    roles/logging.logWriter \
+    roles/monitoring.metricWriter \
+    roles/cloudtrace.agent; do
+    IAM_BINDINGS+=("serviceAccount:${AGENT_SA}|${ag_role}")
+  done
+  for role in \
+    roles/config.agent \
+    roles/artifactregistry.admin \
+    roles/run.admin \
+    roles/iap.admin \
+    roles/spanner.admin \
+    roles/secretmanager.admin \
+    roles/cloudkms.admin \
+    roles/iam.serviceAccountAdmin \
+    roles/iam.serviceAccountUser \
+    roles/resourcemanager.projectIamAdmin \
+    roles/dlp.admin \
+    roles/modelarmor.admin \
+    roles/monitoring.alertPolicyEditor \
+    roles/compute.securityAdmin \
+    roles/storage.admin \
+    roles/logging.logWriter; do
+    IAM_BINDINGS+=("serviceAccount:${INFRA_SA}|${role}")
+  done
   for cb_role in \
     roles/config.admin \
     roles/artifactregistry.writer \
@@ -277,11 +350,10 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
     roles/run.admin \
     roles/storage.objectAdmin \
     roles/logging.logWriter; do
-    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-      --member="serviceAccount:${CB_SA}" \
-      --role="${cb_role}" \
-      --condition=None >/dev/null
+    IAM_BINDINGS+=("serviceAccount:${CB_SA}|${cb_role}")
   done
+  apply_project_iam_bindings "${PROJECT_ID}" "${IAM_BINDINGS[@]}"
+
   gcloud iam service-accounts add-iam-policy-binding "${INFRA_SA}" \
     --project="${PROJECT_ID}" \
     --member="serviceAccount:${CB_SA}" \
@@ -294,6 +366,8 @@ if [[ "${SKIP_BOOTSTRAP}" != "true" ]]; then
     --role="roles/iam.serviceAccountTokenCreator" >/dev/null
 fi
 
+export CLOUDSDK_BILLING_QUOTA_PROJECT="${PROJECT_ID}"
+
 echo "[5/5] Submitting Google Cloud Build deployment (${ENV_NAME} -> ${PROJECT_ID} / ${GCP_REGION})..."
 gcloud builds submit "${TOOLKIT_ROOT}" \
   --project="${PROJECT_ID}" \
@@ -304,16 +378,11 @@ gcloud builds submit "${TOOLKIT_ROOT}" \
 # Ensure Unified MCP Middleware SA can invoke Vertex AI Agent Engine (:query)
 MW_SA="ai-sdlc-mw-${ENV_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 if gcloud iam service-accounts describe "${MW_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-  for mw_role in \
-    roles/aiplatform.user \
-    roles/modelarmor.user \
-    roles/dlp.user \
-    roles/monitoring.metricWriter; do
-    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
-      --member="serviceAccount:${MW_SA}" \
-      --role="${mw_role}" \
-      --condition=None >/dev/null
-  done 2>&1 || true
+  apply_project_iam_bindings "${PROJECT_ID}" \
+    "serviceAccount:${MW_SA}|roles/aiplatform.user" \
+    "serviceAccount:${MW_SA}|roles/modelarmor.user" \
+    "serviceAccount:${MW_SA}|roles/dlp.user" \
+    "serviceAccount:${MW_SA}|roles/monitoring.metricWriter" || true
 fi
 
 MW_URL="$(gcloud run services describe "${MW_SVC}" --project="${PROJECT_ID}" --region="${GCP_REGION}" --format='value(status.url)' 2>/dev/null || true)"
