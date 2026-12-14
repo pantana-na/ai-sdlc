@@ -107,10 +107,14 @@ REQ_BODY="$(python3 -c 'import json,sys; print(json.dumps({"proposal_id": sys.ar
   "${PROPOSAL_ID}" "${PAYLOAD_SHA256}" "${TTL_SECONDS}" "${REASON}")"
 
 echo "[2/2] Submitting signed human approval to ${HITL_URL}/v1/hitl/approve ..."
-APP_BEARER="${HUB_AUTH_TOKEN:-gcloud-oidc-verified-session}"
+AUTH_HDR=()
+if [[ -n "${HUB_AUTH_TOKEN:-}" ]]; then
+  AUTH_HDR=(-H "Authorization: Bearer ${HUB_AUTH_TOKEN}")
+fi
 RESP_JSON="$(curl -fsS -X POST "${HITL_URL}/v1/hitl/approve" \
   -H "X-Serverless-Authorization: Bearer ${ID_TOKEN}" \
-  -H "Authorization: Bearer ${APP_BEARER}" \
+  -H "X-AI-SDLC-OIDC-Token: ${ID_TOKEN}" \
+  "${AUTH_HDR[@]}" \
   -H "X-Authenticated-Email: ${APPROVER_EMAIL}" \
   -H "X-Idempotency-Key: ${IDEM_KEY}" \
   -H "Content-Type: application/json" \
