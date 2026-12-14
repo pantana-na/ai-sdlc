@@ -80,23 +80,248 @@ def _spanner_db() -> Any | None:
     return spanner.Client(project=project).instance(instance_id).database(database_id)
 
 
+def _is_three_part_jwt(token: str) -> bool:
+    parts = token.split(".")
+    return len(parts) == 3 and all(len(p) >= 2 for p in parts)
+
+
+def _verify_iap_jwt(token: str, audience: str | None = None) -> dict[str, Any]:
+    """Cryptographically verify a Google Cloud IAP JWT assertion against Google's IAP JWK set."""
+    import google.auth.transport.requests
+    import google.oauth2.id_token
+
+    claims = google.oauth2.id_token.verify_token(
+        token,
+        google.auth.transport.requests.Request(),
+        audience=audience or None,
+        certs_url="https://www.gstatic.com/iap/verify/public_key-jwk",
+    )
+    if not isinstance(claims, dict):
+        raise ValueError("Invalid IAP JWT claims payload")
+    iss = str(claims.get("iss") or "")
+    if iss != "https://cloud.google.com/iap":
+        raise ValueError(f"Untrusted IAP issuer: {iss!r}")
+    return claims
+
+
+def _verify_google_oidc_jwt(token: str, audience: str | None = None) -> dict[str, Any]:
+    """Cryptographically verify a Google OIDC identity token (signature, issuer, expiry, optional audience)."""
+    import google.auth.transport.requests
+    import google.oauth2.id_token
+
+    claims = google.oauth2.id_token.verify_oauth2_token(
+        token,
+        google.auth.transport.requests.Request(),
+        audience=audience or None,
+    )
+    if not isinstance(claims, dict):
+        raise ValueError("Invalid OIDC JWT claims payload")
+    iss = str(claims.get("iss") or "")
+    if iss not in {"accounts.google.com", "https://accounts.google.com"}:
+        raise ValueError(f"Untrusted OIDC issuer: {iss!r}")
+    return claims
+
+
+def _normalize_email(raw: str | None) -> str:
+    val = (raw or "").strip()
+    if val.startswith("accounts.google.com:"):
+        val = val.split(":", 1)[1].strip()
+    return val
+
+
+def _verify_caller_auth(
+    x_goog_iap_jwt_assertion: str | None,
+    authorization: str | None,
+    x_authenticated_email: str | None = None,
+    x_goog_authenticated_user_email: str | None = None,
+    *,
+    x_ai_sdlc_oidc_token: str | None = None,
+    require_email: bool = True,
+) -> str:
+    """Cryptographically verify IAP JWT, Google OIDC JWT, or constant-time `HUB_AUTH_TOKEN`.
+
+    Prevents CWE-287 / CWE-306 auth bypass and Four-Eyes spoofing:
+      - Unverified arbitrary Bearer strings (e.g., `Bearer 0123456789abcdef`) are ALWAYS rejected (`401`).
+      - On Cloud Run (`K_SERVICE`), in `prod`, in `sovereign` profile, or when `IAP_AUDIENCE` /
+        `HITL_AUDIENCE` / `REQUIRE_CRYPTO_AUTH=true` is set, IAP and Google OIDC JWTs are
+        cryptographically verified and identity (`email`) is taken STRICTLY from verified JWT
+        claims (never trusting caller-spoofable `X-Authenticated-Email`).
+      - `HUB_AUTH_TOKEN` (when configured) is compared with constant-time `hmac.compare_digest`.
+    """
+    env_name = os.getenv("AI_SDLC_ENV", "nonprod").strip().lower()
+    is_prod = env_name == "prod"
+    is_sovereign = _requires_four_eyes()
+    on_cloud_run = bool(os.getenv("K_SERVICE", "").strip())
+    iap_audience = os.getenv("IAP_AUDIENCE", "").strip()
+    hitl_audience = os.getenv("HITL_AUDIENCE", "").strip()
+    expected_bearer = os.getenv("HUB_AUTH_TOKEN", "").strip()
+    require_crypto = (
+        is_prod
+        or is_sovereign
+        or on_cloud_run
+        or bool(iap_audience)
+        or bool(hitl_audience)
+        or os.getenv("REQUIRE_CRYPTO_AUTH", "false").strip().lower() == "true"
+        or os.getenv("VERIFY_OIDC_JWT", "false").strip().lower() == "true"
+    )
+
+    if x_goog_iap_jwt_assertion and x_goog_iap_jwt_assertion.strip():
+        iap_token = x_goog_iap_jwt_assertion.strip()
+        if not _is_three_part_jwt(iap_token):
+            raise HTTPException(status_code=401, detail="Malformed IAP JWT assertion")
+        if require_crypto:
+            if is_prod and not iap_audience:
+                raise HTTPException(
+                    status_code=401,
+                    detail="IAP_AUDIENCE must be configured to verify IAP JWT assertions in prod",
+                )
+            try:
+                claims = _verify_iap_jwt(iap_token, audience=iap_audience or None)
+            except Exception as exc:
+                raise HTTPException(status_code=401, detail=f"Invalid IAP JWT assertion: {exc}") from exc
+            verified_email = _normalize_email(str(claims.get("email") or ""))
+            if require_email and ("@" not in verified_email):
+                raise HTTPException(status_code=401, detail="Verified IAP JWT missing email claim")
+            return verified_email or str(claims.get("sub") or "iap-principal")
+
+        # Offline unit-test mode only (not Cloud Run, not prod/sovereign, no audience env)
+        email = _normalize_email(x_goog_authenticated_user_email or x_authenticated_email)
+        if require_email and ("@" not in email):
+            raise HTTPException(status_code=401, detail="Authenticated approver email header required")
+        return email or "iap-test-principal"
+
+    if x_ai_sdlc_oidc_token and x_ai_sdlc_oidc_token.strip():
+        oidc_tok = x_ai_sdlc_oidc_token.strip()
+        if oidc_tok.startswith("Bearer "):
+            oidc_tok = oidc_tok[7:].strip()
+        if not _is_three_part_jwt(oidc_tok):
+            raise HTTPException(status_code=401, detail="Malformed X-AI-SDLC-OIDC-Token JWT")
+        if is_prod and not hitl_audience:
+            raise HTTPException(
+                status_code=401,
+                detail="HITL_AUDIENCE must be configured to verify OIDC JWTs in prod",
+            )
+        try:
+            claims = _verify_google_oidc_jwt(oidc_tok, audience=hitl_audience or None)
+        except Exception as exc:
+            raise HTTPException(status_code=401, detail=f"Invalid Google OIDC JWT: {exc}") from exc
+        verified_email = _normalize_email(str(claims.get("email") or ""))
+        if require_email and ("@" not in verified_email):
+            raise HTTPException(status_code=401, detail="Verified Google OIDC JWT missing email claim")
+        return verified_email or str(claims.get("sub") or "oidc-principal")
+
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+        if not token:
+            raise HTTPException(status_code=401, detail="Empty Bearer token")
+        if expected_bearer and hmac.compare_digest(token, expected_bearer):
+            email = _normalize_email(x_goog_authenticated_user_email or x_authenticated_email)
+            if require_email and ("@" not in email):
+                raise HTTPException(status_code=401, detail="Authenticated approver email header required")
+            return email or "hub-bearer-principal"
+
+        if _is_three_part_jwt(token):
+            if require_crypto:
+                if is_prod and not hitl_audience:
+                    raise HTTPException(
+                        status_code=401,
+                        detail="HITL_AUDIENCE must be configured to verify OIDC JWTs in prod",
+                    )
+                try:
+                    claims = _verify_google_oidc_jwt(token, audience=hitl_audience or None)
+                except Exception as exc:
+                    raise HTTPException(status_code=401, detail=f"Invalid Google OIDC JWT: {exc}") from exc
+                verified_email = _normalize_email(str(claims.get("email") or ""))
+                if require_email and ("@" not in verified_email):
+                    raise HTTPException(status_code=401, detail="Verified Google OIDC JWT missing email claim")
+                return verified_email or str(claims.get("sub") or "oidc-principal")
+
+            email = _normalize_email(x_goog_authenticated_user_email or x_authenticated_email)
+            if require_email and ("@" not in email):
+                raise HTTPException(status_code=401, detail="Authenticated approver email header required")
+            return email or "oidc-test-principal"
+
+        # Non-JWT arbitrary Bearer strings are NEVER accepted (blocks CWE-287 & CWE-306 bypass)
+        raise HTTPException(
+            status_code=401,
+            detail="Valid cryptographically signed IAP/OIDC JWT or HUB_AUTH_TOKEN required for HITL action",
+        )
+
+    raise HTTPException(status_code=401, detail="Verified IAP JWT or OIDC Bearer token required for HITL action")
+
+
 def _extract_verified_identity(
     x_goog_iap_jwt_assertion: str | None,
     authorization: str | None,
     x_authenticated_email: str | None,
     x_goog_authenticated_user_email: str | None,
+    x_ai_sdlc_oidc_token: str | None = None,
 ) -> str:
-    has_iap = bool(x_goog_iap_jwt_assertion and len(x_goog_iap_jwt_assertion.strip()) >= 8)
-    has_bearer = bool(authorization and authorization.startswith("Bearer ") and len(authorization[7:].strip()) >= 16)
-    if not (has_iap or has_bearer):
-        raise HTTPException(status_code=401, detail="Verified IAP JWT or OIDC Bearer token required for HITL action")
+    return _verify_caller_auth(
+        x_goog_iap_jwt_assertion,
+        authorization,
+        x_authenticated_email,
+        x_goog_authenticated_user_email,
+        x_ai_sdlc_oidc_token=x_ai_sdlc_oidc_token,
+        require_email=True,
+    )
 
-    raw_email = (x_goog_authenticated_user_email or x_authenticated_email or "").strip()
-    if raw_email.startswith("accounts.google.com:"):
-        raw_email = raw_email.split(":", 1)[1]
-    if not raw_email or "@" not in raw_email:
-        raise HTTPException(status_code=401, detail="Authenticated approver email header required")
-    return raw_email
+
+CSRF_TTL_SECONDS = 900
+
+
+def generate_csrf_token(
+    proposal_id: str,
+    payload_sha256: str,
+    viewer_email: str,
+    issued_at: int | None = None,
+) -> str:
+    """Mint a stateless HMAC-SHA256 Anti-CSRF token bound to `(proposal_id, payload_sha256, viewer_email)`."""
+    ts = int(time.time()) if issued_at is None else int(issued_at)
+    msg = f"csrf|{proposal_id.strip()}|{payload_sha256.strip().lower()}|{viewer_email.strip().lower()}|{ts}".encode("utf-8")
+    sig = hmac.new(_signing_secret(), msg, hashlib.sha256).hexdigest()
+    return f"{ts}.{sig}"
+
+
+def verify_csrf_token(
+    token: str,
+    proposal_id: str,
+    payload_sha256: str,
+    approver_email: str,
+    now: int | None = None,
+) -> bool:
+    """Verify Anti-CSRF token HMAC signature, TTL (15m), and exact binding to proposal, digest & approver."""
+    if not token or "." not in token:
+        return False
+    ts_str, provided_sig = token.split(".", 1)
+    if not ts_str.isdigit() or not provided_sig:
+        return False
+    issued_at = int(ts_str)
+    cur = int(time.time()) if now is None else int(now)
+    if cur < issued_at - 30 or (cur - issued_at) > CSRF_TTL_SECONDS:
+        return False
+    expected = generate_csrf_token(proposal_id, payload_sha256, approver_email, issued_at=issued_at)
+    return hmac.compare_digest(f"{ts_str}.{provided_sig}", expected)
+
+
+def _enforce_same_origin(request: Request) -> None:
+    """Reject cross-origin browser form submissions (CWE-352 defense-in-depth)."""
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+        raise HTTPException(status_code=403, detail=f"Cross-site request rejected (Sec-Fetch-Site={sec_fetch_site})")
+
+    req_host = (request.headers.get("host") or "").strip().lower()
+    for hdr_name in ("origin", "referer"):
+        hdr_val = (request.headers.get(hdr_name) or "").strip()
+        if not hdr_val:
+            continue
+        parsed = urllib.parse.urlparse(hdr_val)
+        hdr_host = (parsed.netloc or "").strip().lower()
+        if req_host and hdr_host and hdr_host != req_host:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Cross-origin request rejected ({hdr_name} host mismatch)",
+            )
 
 
 def _lookup_idempotency_spanner(idem_key: str) -> tuple[str, dict[str, Any]] | None:
@@ -384,13 +609,16 @@ def health() -> dict[str, Any]:
 def propose(
     req: ProposalRequest,
     x_goog_iap_jwt_assertion: str | None = Header(default=None),
+    x_ai_sdlc_oidc_token: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Open a tamper-evident phase gate or ADR proposal (`PROPOSED_AWAITING_HITL`)."""
-    has_iap = bool(x_goog_iap_jwt_assertion and len(x_goog_iap_jwt_assertion.strip()) >= 8)
-    has_bearer = bool(authorization and authorization.startswith("Bearer ") and len(authorization[7:].strip()) >= 16)
-    if not (has_iap or has_bearer):
-        raise HTTPException(status_code=401, detail="Verified IAP JWT or OIDC Bearer token required to open proposal")
+    caller_identity = _verify_caller_auth(
+        x_goog_iap_jwt_assertion,
+        authorization,
+        x_ai_sdlc_oidc_token=x_ai_sdlc_oidc_token,
+        require_email=False,
+    )
 
     gate_stage = req.gate_stage.strip().upper()
     if gate_stage not in VALID_GATE_STAGES:
@@ -398,11 +626,16 @@ def propose(
     if not re.fullmatch(r"[0-9a-fA-F]{64}", req.payload_sha256):
         raise HTTPException(status_code=400, detail="payload_sha256 must be a 64-char hex SHA-256 digest")
 
+    proposer_email = req.proposer_email.strip()
+    if not proposer_email and "@" in caller_identity:
+        proposer_email = caller_identity
+
     record = {
         "proposal_id": req.proposal_id.strip(),
         "gate_stage": gate_stage,
         "payload_sha256": req.payload_sha256.lower(),
-        "proposer_email": req.proposer_email.strip(),
+        "proposer_email": proposer_email,
+        "authenticated_proposer_caller": caller_identity,
         "summary": req.summary.strip(),
         "repo": req.repo.strip(),
         "artifact_paths": [str(p).strip() for p in req.artifact_paths if str(p).strip()],
@@ -422,6 +655,7 @@ def propose(
 def approve(
     req: ApprovalRequest,
     x_goog_iap_jwt_assertion: str | None = Header(default=None),
+    x_ai_sdlc_oidc_token: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
     x_authenticated_email: str | None = Header(default=None),
     x_goog_authenticated_user_email: str | None = Header(default=None),
@@ -432,6 +666,7 @@ def approve(
         authorization,
         x_authenticated_email,
         x_goog_authenticated_user_email,
+        x_ai_sdlc_oidc_token=x_ai_sdlc_oidc_token,
     )
     if not x_idempotency_key or len(x_idempotency_key.strip()) < 8:
         raise HTTPException(status_code=400, detail="X-Idempotency-Key header (>=8 chars) is required")
@@ -553,6 +788,7 @@ def _render_approval_html(
     four_eyes = bool(status_data.get("four_eyes_required"))
     policy_badge = "FOUR-EYES REQUIRED (Sovereign / Prod)" if four_eyes else "STANDARD AUDIT (Non-Prod)"
     idem_default = f"ui-{proposal_id}-{sha[:12]}-{int(time.time())}"
+    csrf_tok = generate_csrf_token(proposal_id, str(status_data.get("payload_sha256") or ""), viewer_email)
     is_approved = bool(status_data.get("approved"))
 
     action_block = (
@@ -562,6 +798,7 @@ def _render_approval_html(
         <form method="POST" action="/ui/approve/{pid}">
           <input type="hidden" name="payload_sha256" value="{sha}" />
           <input type="hidden" name="idempotency_key" value="{esc(idem_default)}" />
+          <input type="hidden" name="csrf_token" value="{esc(csrf_tok)}" />
           <label for="reason">Approval Note (optional):</label>
           <input id="reason" name="reason" type="text" placeholder="Reviewed WAF/SAIF compliance and test evidence" />
           <button type="submit">Approve &amp; Sign Gate ({stage})</button>
@@ -613,14 +850,29 @@ def _render_approval_html(
 @app.get("/ui/approve/{proposal_id}", response_class=HTMLResponse)
 def approval_ui_get(
     proposal_id: str,
+    x_goog_iap_jwt_assertion: str | None = Header(default=None),
+    x_ai_sdlc_oidc_token: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
     x_authenticated_email: str | None = Header(default=None),
     x_goog_authenticated_user_email: str | None = Header(default=None),
 ) -> HTMLResponse:
-    """One-click Human Approval UI behind Cloud Run IAP / OIDC."""
+    """One-click Human Approval UI behind Cloud Run IAP / OIDC (emits HMAC Anti-CSRF token)."""
     status_data = _build_status(proposal_id)
-    viewer = (x_goog_authenticated_user_email or x_authenticated_email or "").strip()
-    if viewer.startswith("accounts.google.com:"):
-        viewer = viewer.split(":", 1)[1]
+    viewer = ""
+    if x_goog_iap_jwt_assertion or x_ai_sdlc_oidc_token or authorization:
+        try:
+            viewer = _verify_caller_auth(
+                x_goog_iap_jwt_assertion,
+                authorization,
+                x_authenticated_email,
+                x_goog_authenticated_user_email,
+                x_ai_sdlc_oidc_token=x_ai_sdlc_oidc_token,
+                require_email=False,
+            )
+        except HTTPException:
+            viewer = ""
+    if not viewer or "@" not in viewer:
+        viewer = _normalize_email(x_goog_authenticated_user_email or x_authenticated_email)
     return HTMLResponse(
         content=_render_approval_html(proposal_id=proposal_id, status_data=status_data, viewer_email=viewer)
     )
@@ -631,16 +883,19 @@ async def approval_ui_post(
     proposal_id: str,
     request: Request,
     x_goog_iap_jwt_assertion: str | None = Header(default=None),
+    x_ai_sdlc_oidc_token: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
     x_authenticated_email: str | None = Header(default=None),
     x_goog_authenticated_user_email: str | None = Header(default=None),
 ) -> HTMLResponse:
-    """Handle one-click form submission from the Human Approval UI (enforces full auth + four-eyes)."""
+    """Handle one-click form submission from the Human Approval UI (enforces full auth, CSRF & four-eyes)."""
+    _enforce_same_origin(request)
     approver_email = _extract_verified_identity(
         x_goog_iap_jwt_assertion,
         authorization,
         x_authenticated_email,
         x_goog_authenticated_user_email,
+        x_ai_sdlc_oidc_token=x_ai_sdlc_oidc_token,
     )
     raw_body = (await request.body()).decode("utf-8", errors="ignore")
     content_type = (request.headers.get("content-type") or "").lower()
@@ -651,9 +906,17 @@ async def approval_ui_post(
         form_data = {k: (v[0] if v else "") for k, v in parsed.items()}
 
     payload_sha256 = str(form_data.get("payload_sha256") or "").strip().lower()
-    if not payload_sha256:
-        current = _build_status(proposal_id)
-        payload_sha256 = str(current.get("payload_sha256") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", payload_sha256):
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit 64-char payload_sha256 from the approval form is required",
+        )
+    csrf_token = str(form_data.get("csrf_token") or "").strip()
+    if not verify_csrf_token(csrf_token, proposal_id, payload_sha256, approver_email):
+        raise HTTPException(
+            status_code=403,
+            detail="Missing, expired, or invalid Anti-CSRF token; reload the approval page and try again.",
+        )
     idem_key = str(form_data.get("idempotency_key") or f"ui-{proposal_id}-{payload_sha256[:12]}").strip()
     reason = str(form_data.get("reason") or "Approved via HITL Web UI").strip()
 

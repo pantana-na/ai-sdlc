@@ -88,8 +88,9 @@ def forward_jsonrpc(
         else:
             token = token_cache.get_token(force_refresh=(attempt == 1))
             headers["X-Serverless-Authorization"] = f"Bearer {token}"
-            app_bearer = os.getenv("HUB_AUTH_TOKEN", "").strip() or "gcloud-oidc-verified-session"
-            headers["Authorization"] = f"Bearer {app_bearer}"
+            headers["X-AI-SDLC-OIDC-Token"] = token
+            if os.getenv("HUB_AUTH_TOKEN", "").strip():
+                headers["Authorization"] = f"Bearer {os.getenv('HUB_AUTH_TOKEN', '').strip()}"
 
         req = urllib.request.Request(mcp_url, data=body, headers=headers, method="POST")  # noqa: S310
         try:

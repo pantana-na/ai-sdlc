@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -1068,6 +1069,7 @@ def apply_payload_to_spanner(
     database_id: str,
     *,
     generate_embeddings: bool = True,
+    strict_embeddings: bool = True,
     ai_region: str | None = None,
     embedding_model: str | None = None,
     scope_repo: str = "",
@@ -1117,7 +1119,10 @@ def apply_payload_to_spanner(
     orphan_chunk_ids = compute_orphan_chunk_ids(existing_chunks_by_source, current_chunks_by_source)
 
     # 2. Compute 768-dim embeddings ONLY for chunks with changed content_sha256 or NULL embedding
+    logger = logging.getLogger(__name__)
     new_embeddings: dict[str, list[float]] = {}
+    stale_chunks: list[dict[str, Any]] = []
+    embedding_error: str = ""
     if generate_embeddings and payload.chunks:
         stale_chunks = select_chunks_needing_embeddings(payload.chunks, existing_chunk_state)
         if stale_chunks:
@@ -1129,10 +1134,29 @@ def apply_payload_to_spanner(
                     ai_region=resolved_region,
                     model_name=embedding_model,
                 )
-            except Exception:
+            except Exception as exc:
+                embedding_error = f"{type(exc).__name__}: {exc}"
+                logger.error(
+                    "Embedding generation failed for %d stale chunk(s) (region=%s, model=%s): %s",
+                    len(stale_chunks),
+                    resolved_region,
+                    embedding_model or os.getenv("MODEL_EMBEDDING", "gemini-embedding-001"),
+                    embedding_error,
+                )
+                if strict_embeddings:
+                    raise RuntimeError(
+                        f"Embedding generation failed for {len(stale_chunks)} chunk(s) in {resolved_region}: {embedding_error}"
+                    ) from exc
                 new_embeddings = {}
+    cache_hits = max(0, len(payload.chunks) - len(stale_chunks)) if generate_embeddings else 0
+    embeddings_failed = max(0, len(stale_chunks) - len(new_embeddings)) if generate_embeddings else 0
+    if generate_embeddings and strict_embeddings and embeddings_failed > 0:
+        raise RuntimeError(
+            f"Incomplete embedding generation: computed {len(new_embeddings)} of {len(stale_chunks)} stale chunk(s)"
+        )
     counts["EmbeddingsComputed"] = len(new_embeddings)
-    counts["EmbeddingsCacheSkipped"] = max(0, len(payload.chunks) - len(new_embeddings))
+    counts["EmbeddingsCacheSkipped"] = cache_hits
+    counts["EmbeddingsFailed"] = embeddings_failed
 
     # 3. Inspect existing Services, Owners, Apis, and Requirements so all FK edges stay valid
     #    and curated org_catalog rows (`domain != 'spec-discovered'`) are NEVER overwritten.
@@ -1665,6 +1689,7 @@ def sync_spec_files_to_spanner(
     environment: str = "nonprod",
     default_lifecycle_status: str = "ACTIVE",
     generate_embeddings: bool = True,
+    strict_embeddings: bool = True,
     ai_region: str = "asia-southeast1",
     embedding_model: str | None = None,
 ) -> dict[str, Any]:
@@ -1720,6 +1745,7 @@ def sync_spec_files_to_spanner(
         instance_id=instance_id,
         database_id=database_id,
         generate_embeddings=generate_embeddings,
+        strict_embeddings=strict_embeddings,
         ai_region=ai_region,
         embedding_model=embedding_model,
         scope_repo=repo.strip().strip("/"),
@@ -1765,6 +1791,11 @@ def main() -> int:
     parser.add_argument("--database", default="")
     parser.add_argument("--ai-region", default=os.getenv("AI_REGION", "asia-southeast1"))
     parser.add_argument("--no-embeddings", action="store_true", help="Skip 768-dim embedding computation")
+    parser.add_argument(
+        "--allow-degraded-embeddings",
+        action="store_true",
+        help="Do not fail closed if Vertex AI embedding generation fails; record EmbeddingsFailed instead.",
+    )
     parser.add_argument("--seed-demo", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -1803,6 +1834,7 @@ def main() -> int:
             args.instance,
             args.database,
             generate_embeddings=not args.no_embeddings,
+            strict_embeddings=not args.allow_degraded_embeddings,
             ai_region=args.ai_region,
             scope_repo=args.repo,
             scope_branch=args.branch,

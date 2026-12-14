@@ -17,14 +17,15 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
 
 DANGEROUS_SHELL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("Root filesystem wipe", re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/(?:\s|$)")),
-    ("Unpinned remote pipe-to-shell", re.compile(r"\b(curl|wget)\b[^\n|]*\|\s*(ba)?sh\b")),
-    ("Force push to protected branch", re.compile(r"\bgit\s+push\b[^\n]*(--force|-f)\b")),
+    ("Root filesystem wipe", re.compile(r"(?:^|[;&|]\s*)(?:/(?:usr/)?bin/)?rm\b[^\n;&|]*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)[^\n;&|]*(?:\s+/(?:\*|\.\.)?(?:\s|$)|\s+(?:~|\$HOME|\$\{HOME\})(?:/\*?)?(?:\s|$))")),
+    ("Unpinned remote pipe-to-shell", re.compile(r"\b(curl|wget)\b[^\n|]*\|\s*(?:/(?:usr/)?bin/)?(ba|z|da|k)?sh\b|\b(curl|wget)\b[^\n|]*\|\s*python3?\b|\b(ba|z)?sh\s+<\(\s*(curl|wget)\b|\beval\s+[\"']?\$\(\s*(curl|wget)\b")),
+    ("Force push to protected branch", re.compile(r"\bgit\s+push\b[^\n;&|]*(?:--force(?:-with-lease|-if-includes)?|-f\b|--mirror\b|\s\+[^\s;&|]+)")),
     ("Prohibited public IAM binding", re.compile(r"\b(allUsers|allAuthenticatedUsers)\b", re.IGNORECASE)),
     ("Unsafe shell sourcing of .env", re.compile(r"(^|[;&|]\s*)(source|\.)\s+[^\n]*\.env\b")),
     ("Agent HITL self-approval CLI invocation (SAIF RAC)", re.compile(r"\bhitl-approve\.sh\b", re.IGNORECASE)),
@@ -106,6 +107,91 @@ def _dir_has_cloudbuild_yaml(start_dir: Path) -> bool:
             break
         cur = cur.parent
     return False
+
+
+_SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||;|\||\n)")
+
+
+def _detect_tokenized_shell_bypass(cmd_text: str) -> str | None:
+    """Tokenized (`shlex`) inspection catching split flags (`rm -r -f /*`), refspec `+main`, and `.env` exports."""
+    for segment in _SHELL_SPLIT_RE.split(cmd_text):
+        seg = segment.strip()
+        if not seg:
+            continue
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            tokens = seg.split()
+        if not tokens:
+            continue
+
+        # Skip leading env assignments or `sudo` / `env`
+        idx = 0
+        while idx < len(tokens) and (tokens[idx] in ("sudo", "env", "command") or "=" in tokens[idx]):
+            idx += 1
+        if idx >= len(tokens):
+            continue
+
+        prog = Path(tokens[idx]).name
+        rest = tokens[idx + 1 :]
+
+        if prog == "rm":
+            has_recursive = any(
+                t in ("--recursive", "-R", "-r") or (t.startswith("-") and not t.startswith("--") and ("r" in t or "R" in t))
+                for t in rest
+            )
+            has_force = any(
+                t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t)
+                for t in rest
+            )
+            targets = [t for t in rest if not t.startswith("-")]
+            dangerous_targets = {
+                "/",
+                "/*",
+                "/.",
+                "/..",
+                "~",
+                "~/",
+                "~/*",
+                "$HOME",
+                "${HOME}",
+                "$HOME/*",
+                "${HOME}/*",
+                "/etc",
+                "/usr",
+                "/bin",
+                "/sbin",
+                "/lib",
+                "/lib64",
+                "/var",
+                "/boot",
+                "/root",
+                "/home",
+                "/opt",
+                "/sys",
+                "/proc",
+                "/dev",
+            }
+            if has_recursive and (has_force or any(t.rstrip("/") in dangerous_targets or t in dangerous_targets for t in targets)):
+                if any(
+                    t in dangerous_targets
+                    or t.rstrip("/") in dangerous_targets
+                    or re.fullmatch(r"/+\*?", t)
+                    for t in targets
+                ):
+                    return "Blocked dangerous pattern: Root/Home/System recursive filesystem wipe"
+
+        if prog == "git" and len(rest) >= 1 and rest[0] == "push":
+            push_args = rest[1:]
+            for arg in push_args:
+                if arg in ("-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror"):
+                    return "Blocked dangerous pattern: Force push to protected branch"
+                if arg.startswith("+") and len(arg) > 1:
+                    return "Blocked dangerous pattern: Force refspec (+branch) git push"
+
+        if prog in ("export", "eval") and any(".env" in t for t in rest):
+            return "Blocked dangerous pattern: Unsafe shell export/eval of .env"
+    return None
 
 
 def _detect_cloudbuild_tag_bypass(cmd_text: str, event: dict[str, Any], tool_input: Any) -> str | None:
@@ -229,6 +315,9 @@ def evaluate_pre_tool_use(event: dict[str, Any]) -> dict[str, Any]:
                     return {"decision": "deny", "reason": f"Blocked dangerous pattern: {label}"}
         if _is_shell_tool(tool_name):
             for leaf in leaves:
+                tok_bypass = _detect_tokenized_shell_bypass(leaf)
+                if tok_bypass:
+                    return {"decision": "deny", "reason": tok_bypass}
                 cb_bypass = _detect_cloudbuild_tag_bypass(leaf, event, tool_input)
                 if cb_bypass:
                     return {"decision": "deny", "reason": cb_bypass}

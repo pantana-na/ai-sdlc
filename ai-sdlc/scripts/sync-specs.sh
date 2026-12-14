@@ -141,14 +141,17 @@ payload = {
     "generate_embeddings": gen_emb,
     "files": files,
 }
+headers = {
+    "X-Serverless-Authorization": f"Bearer {id_token}",
+    "X-AI-SDLC-OIDC-Token": id_token,
+    "Content-Type": "application/json",
+}
+if os.environ.get("HUB_AUTH_TOKEN"):
+    headers["Authorization"] = f"Bearer {os.environ['HUB_AUTH_TOKEN']}"
 req = urllib.request.Request(
     f"{mw_url}/v1/specs/sync",
     data=json.dumps(payload).encode("utf-8"),
-    headers={
-        "X-Serverless-Authorization": f"Bearer {id_token}",
-        "Authorization": f"Bearer {os.environ.get('HUB_AUTH_TOKEN') or 'gcloud-oidc-verified-session'}",
-        "Content-Type": "application/json",
-    },
+    headers=headers,
     method="POST",
 )
 try:

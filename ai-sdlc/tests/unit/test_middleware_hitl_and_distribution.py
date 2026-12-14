@@ -553,6 +553,7 @@ def test_specs_sync_endpoint_phase_gate_tool_hitl_ui_four_eyes_and_anti_self_app
     hitl_mod._IDEMPOTENCY_STORE.clear()
     monkeypatch.setenv("TOOLKIT_PROFILE", "sovereign")
     monkeypatch.setenv("AI_SDLC_ENV", "nonprod")
+    monkeypatch.setenv("HUB_AUTH_TOKEN", "verified-oidc-test-token-12345")
     hitl_client = TestClient(hitl_mod.app)
 
     good_sha = "a" * 64
@@ -578,6 +579,11 @@ def test_specs_sync_endpoint_phase_gate_tool_hitl_ui_four_eyes_and_anti_self_app
     assert ui_get.status_code == 200
     assert "GATE_2A_PRE_CODE" in ui_get.text
     assert good_sha in ui_get.text
+    import re as _re
+
+    csrf_match = _re.search(r'name="csrf_token"\s+value="([^"]+)"', ui_get.text)
+    assert csrf_match is not None
+    csrf_tok = csrf_match.group(1)
 
     # Sovereign four-eyes blocks proposer self-approval (HTTP 403)
     self_approve = hitl_client.post(
@@ -596,7 +602,12 @@ def test_specs_sync_endpoint_phase_gate_tool_hitl_ui_four_eyes_and_anti_self_app
     ui_post = hitl_client.post(
         "/ui/approve/GATE2A-ORDER-01",
         headers={**auth, "X-Authenticated-Email": "lead@example.com"},
-        data={"payload_sha256": good_sha, "idempotency_key": "idem-ui-approve-1234", "reason": "LGTM"},
+        data={
+            "payload_sha256": good_sha,
+            "idempotency_key": "idem-ui-approve-1234",
+            "reason": "LGTM",
+            "csrf_token": csrf_tok,
+        },
     )
     assert ui_post.status_code == 200
     assert "signed by" in ui_post.text

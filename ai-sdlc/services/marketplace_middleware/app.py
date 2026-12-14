@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import logging
 import os
@@ -349,20 +350,151 @@ app = FastAPI(
 snapshot_cache = SingleFlightSnapshotCache(ttl_sec=int(os.getenv("MIDDLEWARE_CACHE_TTL_SEC", "60")))
 
 
+def _verify_iap_jwt(token: str, audience: str) -> dict[str, Any]:
+    """Cryptographically verify a Google Cloud IAP JWT assertion against Google's IAP JWK set."""
+    import google.auth.transport.requests
+    import google.oauth2.id_token
+
+    claims = google.oauth2.id_token.verify_token(
+        token,
+        google.auth.transport.requests.Request(),
+        audience=audience,
+        certs_url="https://www.gstatic.com/iap/verify/public_key-jwk",
+    )
+    if not isinstance(claims, dict):
+        raise ValueError("Invalid IAP JWT claims payload")
+    return claims
+
+
+def _verify_google_oidc_jwt(token: str, audience: str | None = None) -> dict[str, Any]:
+    """Cryptographically verify a Google OIDC identity token (signature, issuer, expiry, optional audience)."""
+    import google.auth.transport.requests
+    import google.oauth2.id_token
+
+    claims = google.oauth2.id_token.verify_oauth2_token(
+        token,
+        google.auth.transport.requests.Request(),
+        audience=audience,
+    )
+    if not isinstance(claims, dict):
+        raise ValueError("Invalid OIDC JWT claims payload")
+    iss = str(claims.get("iss") or "")
+    if iss not in {"accounts.google.com", "https://accounts.google.com"}:
+        raise ValueError(f"Untrusted OIDC issuer: {iss!r}")
+    return claims
+
+
+def _is_three_part_jwt(token: str) -> bool:
+    parts = token.split(".")
+    return len(parts) == 3 and all(len(p) >= 2 for p in parts)
+
+
 def require_zero_trust_auth(
     x_goog_iap_jwt_assertion: str | None = Header(default=None),
+    x_ai_sdlc_oidc_token: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
 ) -> str:
-    """Enforce Pattern 1A/1B IAP JWT or verified Bearer OIDC token (zero anonymous access)."""
-    if x_goog_iap_jwt_assertion and len(x_goog_iap_jwt_assertion.strip()) >= 8:
-        return "iap-verified"
+    """Enforce Zero-Trust IAP JWT, cryptographic Google OIDC JWT, or constant-time `HUB_AUTH_TOKEN`.
+
+    Security behavior:
+      - `HUB_AUTH_TOKEN` (when set) is compared via `hmac.compare_digest` (constant-time).
+      - `IAP_AUDIENCE` (when set) triggers full cryptographic IAP JWT verification against Google's IAP JWKS.
+      - `MIDDLEWARE_AUDIENCE` / `VERIFY_OIDC_JWT=true` (or any JWT Bearer in Cloud Run / `prod`) triggers full
+        cryptographic Google OIDC verification via `google.oauth2.id_token.verify_oauth2_token`.
+      - In `prod` (`AI_SDLC_ENV=prod`) or when `REQUIRE_CRYPTO_AUTH=true`, arbitrary length-only tokens and
+        unverified IAP headers are ALWAYS rejected (`401`).
+    """
+    env_mode = os.getenv("AI_SDLC_ENV", "nonprod").strip().lower()
+    is_prod = env_mode == "prod"
+    require_crypto = is_prod or os.getenv("REQUIRE_CRYPTO_AUTH", "false").strip().lower() == "true"
+    iap_audience = os.getenv("IAP_AUDIENCE", "").strip()
     expected_bearer = os.getenv("HUB_AUTH_TOKEN", "").strip()
+    mw_audience = os.getenv("MIDDLEWARE_AUDIENCE", "").strip() or None
+    verify_oidc = (
+        require_crypto
+        or bool(mw_audience)
+        or os.getenv("VERIFY_OIDC_JWT", "false").strip().lower() == "true"
+        or bool(os.getenv("K_SERVICE", "").strip())
+    )
+
+    if x_goog_iap_jwt_assertion and x_goog_iap_jwt_assertion.strip():
+        iap_token = x_goog_iap_jwt_assertion.strip()
+        if iap_audience or require_crypto:
+            if not iap_audience:
+                raise HTTPException(
+                    status_code=401,
+                    detail={
+                        "status": "UNAUTHENTICATED",
+                        "message": "IAP_AUDIENCE must be configured to verify IAP JWT assertions in strict/prod mode",
+                    },
+                )
+            try:
+                claims = _verify_iap_jwt(iap_token, iap_audience)
+                caller_email = str(claims.get("email") or claims.get("sub") or "iap-principal")
+                return f"iap-verified:{caller_email}"
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=401,
+                    detail={"status": "UNAUTHENTICATED", "message": f"Invalid IAP JWT assertion: {exc}"},
+                ) from exc
+        if _is_three_part_jwt(iap_token):
+            return "iap-verified"
+        raise HTTPException(
+            status_code=401,
+            detail={"status": "UNAUTHENTICATED", "message": "Malformed IAP JWT assertion"},
+        )
+
+    if x_ai_sdlc_oidc_token and x_ai_sdlc_oidc_token.strip():
+        oidc_tok = x_ai_sdlc_oidc_token.strip()
+        if oidc_tok.startswith("Bearer "):
+            oidc_tok = oidc_tok[7:].strip()
+        if not _is_three_part_jwt(oidc_tok):
+            raise HTTPException(
+                status_code=401,
+                detail={"status": "UNAUTHENTICATED", "message": "Malformed X-AI-SDLC-OIDC-Token JWT"},
+            )
+        try:
+            claims = _verify_google_oidc_jwt(oidc_tok, audience=mw_audience)
+            caller_email = str(claims.get("email") or claims.get("sub") or "oidc-principal")
+            return f"oidc-verified:{caller_email}"
+        except Exception as exc:
+            raise HTTPException(
+                status_code=401,
+                detail={"status": "UNAUTHENTICATED", "message": f"Invalid Google OIDC JWT: {exc}"},
+            ) from exc
+
     if authorization and authorization.startswith("Bearer "):
         token = authorization[7:].strip()
-        if expected_bearer and token == expected_bearer:
+        if not token:
+            raise HTTPException(
+                status_code=401,
+                detail={"status": "UNAUTHENTICATED", "message": "Empty Bearer token"},
+            )
+        if expected_bearer and hmac.compare_digest(token, expected_bearer):
             return "bearer-verified"
-        if not expected_bearer and len(token) >= 16:
-            return "oidc-bearer"
+        if _is_three_part_jwt(token) and verify_oidc:
+            try:
+                claims = _verify_google_oidc_jwt(token, audience=mw_audience)
+                caller_email = str(claims.get("email") or claims.get("sub") or "oidc-principal")
+                return f"oidc-verified:{caller_email}"
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=401,
+                    detail={"status": "UNAUTHENTICATED", "message": f"Invalid Google OIDC JWT: {exc}"},
+                ) from exc
+        # Fail closed in prod, when HUB_AUTH_TOKEN is configured, or when cryptographic auth is required
+        if require_crypto or expected_bearer or os.getenv("VERIFY_OIDC_JWT", "false").strip().lower() == "true" or mw_audience:
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "status": "UNAUTHENTICATED",
+                    "message": "Valid cryptographically verified IAP/OIDC JWT or HUB_AUTH_TOKEN required",
+                },
+            )
+        # Non-prod defense-in-depth passthrough ONLY behind Cloud Run IAM when legacy non-JWT session marker is sent
+        if len(token) >= 16 and not _is_three_part_jwt(token):
+            return "oidc-iam-passthrough"
+
     raise HTTPException(
         status_code=401,
         detail={"status": "UNAUTHENTICATED", "message": "Valid IAP JWT or OIDC Bearer token required"},
@@ -1007,7 +1139,9 @@ def _hitl_auth_headers(hitl_url: str, *, include_json: bool = False) -> dict[str
             headers["Authorization"] = f"Bearer {id_token}"
         else:
             headers["X-Serverless-Authorization"] = f"Bearer {id_token}"
-            headers["Authorization"] = f"Bearer {os.getenv('HUB_AUTH_TOKEN', '').strip() or 'gcloud-oidc-verified-session'}"
+            headers["X-AI-SDLC-OIDC-Token"] = id_token
+            if os.getenv("HUB_AUTH_TOKEN", "").strip():
+                headers["Authorization"] = f"Bearer {os.getenv('HUB_AUTH_TOKEN', '').strip()}"
     return headers
 
 
@@ -1170,6 +1304,7 @@ class SpecsSyncRequest(BaseModel):
     include_docs: bool = False
     lifecycle_status: str = "ACTIVE"
     generate_embeddings: bool = True
+    strict_embeddings: bool = True
     files: list[SpecFileItem]
 
 
@@ -1346,24 +1481,32 @@ async def sync_specs_endpoint(
             },
         }
 
-    result = await asyncio.to_thread(
-        sync_spec_files_to_spanner,
-        file_dicts,
-        repo=clean_repo,
-        branch=clean_branch,
-        commit_sha=req.commit_sha,
-        merged_branch=clean_merged,
-        include_docs=req.include_docs,
-        project=project,
-        instance_id=instance_id,
-        database_id=database_id,
-        environment=os.getenv("AI_SDLC_ENV", "nonprod"),
-        default_lifecycle_status=clean_status,
-        generate_embeddings=req.generate_embeddings,
-        ai_region=ai_region,
-    )
+    strict_emb = req.strict_embeddings and os.getenv("SPANNER_STRICT_EMBEDDINGS", "true").strip().lower() != "false"
+    try:
+        result = await asyncio.to_thread(
+            sync_spec_files_to_spanner,
+            file_dicts,
+            repo=clean_repo,
+            branch=clean_branch,
+            commit_sha=req.commit_sha,
+            merged_branch=clean_merged,
+            include_docs=req.include_docs,
+            project=project,
+            instance_id=instance_id,
+            database_id=database_id,
+            environment=os.getenv("AI_SDLC_ENV", "nonprod"),
+            default_lifecycle_status=clean_status,
+            generate_embeddings=req.generate_embeddings,
+            strict_embeddings=strict_emb,
+            ai_region=ai_region,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"status": "EMBEDDING_SYNC_FAILED", "reason": str(exc)},
+        ) from exc
     return {
-        "status": "OK",
+        "status": "DEGRADED_EMBEDDINGS_FAILED" if result.get("counts", {}).get("EmbeddingsFailed", 0) > 0 else "OK",
         "persisted_in_spanner": True,
         "screening": sorted(screening_sources),
         **result,

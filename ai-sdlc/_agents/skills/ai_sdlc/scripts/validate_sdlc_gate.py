@@ -159,6 +159,96 @@ def scaffold_workspace(repo_root: Path, skill_dir: Path) -> Dict[str, Any]:
 VALID_HITL_GATES = ("GATE_1_INCEPTION", "GATE_2A_PRE_CODE", "GATE_2_OPERATION", "GATE_3_PROD_DEPLOY")
 
 
+_VOLATILE_REPORT_KEYS = frozenset(
+    {
+        "timestamp",
+        "as_of_timestamp",
+        "duration",
+        "duration_ms",
+        "duration_sec",
+        "elapsed",
+        "elapsed_sec",
+        "time",
+        "startTime",
+        "endTime",
+        "hostname",
+        "output_tail",
+    }
+)
+
+
+def _strip_volatile_json_keys(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_volatile_json_keys(v) for k, v in sorted(obj.items()) if k not in _VOLATILE_REPORT_KEYS}
+    if isinstance(obj, list):
+        return [_strip_volatile_json_keys(item) for item in obj]
+    return obj
+
+
+def _canonical_artifact_digest(repo_root: Path, path: Path) -> str:
+    """Hash source/spec files directly, and canonicalize test/eval reports under `artifacts/` to strip timestamps."""
+    rel_parts = [part.lower() for part in path.relative_to(repo_root).parts]
+    in_artifacts = len(rel_parts) >= 2 and rel_parts[0] == "artifacts"
+    if not in_artifacts:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    if path.suffix.lower() == ".xml":
+        xml_text = path.read_text(encoding="utf-8", errors="ignore")
+        if "<!DOCTYPE" not in xml_text.upper() and "<!ENTITY" not in xml_text.upper():
+            try:
+                root = ET.fromstring(xml_text)  # noqa: S314
+                suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+                cases = []
+                for tc in root.findall(".//testcase"):
+                    outcome = "pass"
+                    if tc.find("failure") is not None:
+                        outcome = "failure"
+                    elif tc.find("error") is not None:
+                        outcome = "error"
+                    elif tc.find("skipped") is not None:
+                        outcome = "skipped"
+                    cases.append((tc.attrib.get("classname", ""), tc.attrib.get("name", ""), outcome))
+                canonical = {
+                    "format": "junit_xml",
+                    "tests": sum(int(s.attrib.get("tests", 0)) for s in suites),
+                    "failures": sum(int(s.attrib.get("failures", 0)) for s in suites),
+                    "errors": sum(int(s.attrib.get("errors", 0)) for s in suites),
+                    "skipped": sum(int(s.attrib.get("skipped", 0)) for s in suites),
+                    "cases": sorted(cases),
+                }
+                return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+            except (ET.ParseError, ValueError):
+                pass
+    elif path.suffix.lower() == ".json":
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+            canonical_obj = _strip_volatile_json_keys(parsed)
+            return hashlib.sha256(json.dumps(canonical_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        except (json.JSONDecodeError, ValueError):
+            pass
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _collect_code_and_test_files(repo_root: Path) -> List[Path]:
+    """Collect production code, tests, evals, IaC, and CI files so Gate 2/3 hashes detect post-approval code tampering."""
+    code_suffixes = {
+        ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".cs",
+        ".sql", ".tf", ".tfvars", ".yaml", ".yml", ".json", ".toml", ".sh",
+    }
+    code_names = {"dockerfile", "makefile", ".env.example", ".gcloudignore", ".dockerignore"}
+    out: List[Path] = []
+    for p in _iter_repo_files(repo_root):
+        rel_parts = [part.lower() for part in p.relative_to(repo_root).parts]
+        if rel_parts and rel_parts[0] in ("artifacts", "reports", "test-results", "docs", "specs"):
+            continue
+        lname = p.name.lower()
+        if lname in (".env", "package-lock.json", "uv.lock", "poetry.lock", "yarn.lock", "pnpm-lock.yaml"):
+            continue
+        if p.suffix.lower() in code_suffixes or lname in code_names or lname.startswith("dockerfile"):
+            out.append(p)
+    return out
+
+
 def collect_gate_artifacts(repo_root: Path, gate_stage: str) -> List[Path]:
     """Deterministically collect repo artifact files bound to a given AI-SDLC inter-phase gate."""
     stage = gate_stage.strip().upper()
@@ -186,12 +276,14 @@ def collect_gate_artifacts(repo_root: Path, gate_stage: str) -> List[Path]:
         _add_glob(specs_dir / "plan", "*.md")
         _add_glob(repo_root / "artifacts", "*.xml")
         _add_glob(repo_root / "artifacts", "*.json")
+        candidates.extend(_collect_code_and_test_files(repo_root))
     elif stage == "GATE_3_PROD_DEPLOY":
         _add_glob(specs_dir / "features", "*.md")
         _add_glob(specs_dir / "plan", "*.md")
         _add_glob(docs_dir, "codemender-*.md")
         _add_glob(repo_root / "artifacts", "*.xml")
         _add_glob(repo_root / "artifacts", "*.json")
+        candidates.extend(_collect_code_and_test_files(repo_root))
     else:
         raise ValueError(f"Unsupported gate_stage '{gate_stage}'. Valid: {VALID_HITL_GATES}")
 
@@ -212,7 +304,7 @@ def compute_gate_payload_sha256(repo_root: Path, gate_stage: str) -> Dict[str, A
     for p in artifacts:
         rel = p.relative_to(repo_root).as_posix()
         rel_paths.append(rel)
-        file_digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        file_digest = _canonical_artifact_digest(repo_root, p)
         hasher.update(f"{rel}:{file_digest}\n".encode("utf-8"))
     return {
         "gate_stage": gate_stage.strip().upper(),
@@ -956,15 +1048,51 @@ def validate_execution(
     }
 
 
+def audit_codemender_reports(repo_root: Path) -> Dict[str, Any]:
+    """Inspect `docs/codemender-*.md` content so failed scans or open Critical/High findings fail closed."""
+    docs_dir = repo_root / "docs"
+    report_paths = sorted(p for p in docs_dir.glob("codemender-*.md") if p.is_file()) if docs_dir.exists() else []
+    if not report_paths:
+        return {
+            "reports_found": [],
+            "valid": False,
+            "errors": ["Missing docs/codemender-*.md SAST audit report."],
+        }
+
+    errors: List[str] = []
+    valid_completed = 0
+    for rp in report_paths:
+        rel = rp.relative_to(repo_root).as_posix()
+        text = rp.read_text(encoding="utf-8", errors="ignore")
+        if re.search(r"\*\*Status:\*\*\s*(?:FAILED|COMPLETED WITH WARNINGS)", text, re.IGNORECASE):
+            errors.append(f"{rel}: CodeMender scan did not complete cleanly (FAILED / COMPLETED WITH WARNINGS).")
+            continue
+        if re.search(r"Scanner Exit Code:\*\*\s*`[1-9]\d*`", text):
+            errors.append(f"{rel}: CodeMender exited with non-zero status code.")
+            continue
+        if re.search(r"cm:\s*command not found|Executable not found on PATH:\s*cm", text, re.IGNORECASE) and "SAST_MODE=FALLBACK_STATIC" not in text:
+            errors.append(f"{rel}: CodeMender binary 'cm' was missing during scan (invalid 0-finding pass).")
+            continue
+        # Check table rows for unaddressed OPEN CRITICAL / HIGH findings
+        for line in text.splitlines():
+            if "|" in line and re.search(r"\b(CRITICAL|HIGH)\b", line) and re.search(r"\bOPEN\b", line, re.IGNORECASE):
+                errors.append(f"{rel}: unaddressed OPEN CRITICAL/HIGH finding row detected.")
+                break
+        valid_completed += 1
+
+    return {
+        "reports_found": [p.relative_to(repo_root).as_posix() for p in report_paths],
+        "valid_reports_count": valid_completed,
+        "valid": valid_completed > 0 and len(errors) == 0,
+        "errors": errors,
+    }
+
+
 def validate_operation(repo_root: Path, *, run_tests: bool = False) -> Dict[str, Any]:
     """Check Phase 3 (Operation) SAST reports, workload-aware WAF/SAIF audit, unified .env, deployment manifests, and Git state."""
-    docs_dir = repo_root / "docs"
     features_dir = repo_root / "specs" / "features"
-    codemender_reports = sorted(
-        str(p.relative_to(repo_root))
-        for p in docs_dir.glob("codemender-*.md")
-        if p.is_file()
-    ) if docs_dir.exists() else []
+    codemender_audit = audit_codemender_reports(repo_root)
+    codemender_reports = codemender_audit["reports_found"]
 
     env_files_checked: Dict[str, Any] = {}
     for env_name in [".env.example", ".env"]:
@@ -1054,7 +1182,7 @@ def validate_operation(repo_root: Path, *, run_tests: bool = False) -> Dict[str,
         and (op_test_run["all_passed"] if op_test_run is not None else test_eval_audit["has_passing_evidence"])
     )
     ready = bool(
-        codemender_reports
+        codemender_audit["valid"]
         and git_info.get("working_tree_clean")
         and no_waf_conflicts
         and cloudbuild_audit["valid"]
@@ -1065,6 +1193,7 @@ def validate_operation(repo_root: Path, *, run_tests: bool = False) -> Dict[str,
         "status": "READY" if ready else "PENDING_OPERATIONAL_GATES",
         "checks": {
             "codemender_sast_reports": codemender_reports,
+            "codemender_sast_audit": codemender_audit,
             "chained_waf_saif_workspace_audit": waf_saif_workspace_audit,
             "unified_env_validation": env_files_checked,
             "deployment_manifests": deployment_artifacts,

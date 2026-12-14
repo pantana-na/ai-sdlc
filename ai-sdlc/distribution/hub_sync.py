@@ -537,10 +537,11 @@ def verify_live_connectivity(
         mcp_headers["Authorization"] = "Bearer local-proxy-session-token"
     else:
         token = _fetch_gcloud_identity_token()
-        app_bearer = os.getenv("HUB_AUTH_TOKEN", "").strip() or "gcloud-oidc-verified-session"
         health_headers["Authorization"] = f"Bearer {token}"
         mcp_headers["X-Serverless-Authorization"] = f"Bearer {token}"
-        mcp_headers["Authorization"] = f"Bearer {app_bearer}"
+        mcp_headers["X-AI-SDLC-OIDC-Token"] = token
+        if os.getenv("HUB_AUTH_TOKEN", "").strip():
+            mcp_headers["Authorization"] = f"Bearer {os.getenv('HUB_AUTH_TOKEN', '').strip()}"
         auth_mode = "gcloud-oidc"
 
     h_status, h_body = requester("GET", f"{base_url}/health", health_headers, None)
