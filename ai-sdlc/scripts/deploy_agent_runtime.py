@@ -53,6 +53,18 @@ def _api_request(
         raise RuntimeError(f"Vertex AI API {method} {url} failed (HTTP {exc.code}): {body}") from exc
 
 
+class _AgentEngineLroError(RuntimeError):
+    """Structured error raised when a Vertex AI Agent Engine LRO finishes with an error."""
+
+    def __init__(self, error: dict[str, Any], metadata: dict[str, Any] | None = None) -> None:
+        self.code = int(error.get("code") or 0)
+        self.error = error
+        self.metadata = metadata or {}
+        logs_url = self.metadata.get("logsUrl") or self.metadata.get("logs_url") or ""
+        suffix = f" | logs_url={logs_url}" if logs_url else ""
+        super().__init__(f"Agent Engine LRO failed: {error}{suffix}")
+
+
 def _wait_lro(region: str, op_name: str, token: str, timeout_sec: int = 600) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_sec
     url = f"https://{region}-aiplatform.googleapis.com/v1beta1/{op_name}"
@@ -60,7 +72,7 @@ def _wait_lro(region: str, op_name: str, token: str, timeout_sec: int = 600) -> 
         res = _api_request("GET", url, token)
         if res.get("done"):
             if "error" in res:
-                raise RuntimeError(f"Agent Engine LRO failed: {res['error']}")
+                raise _AgentEngineLroError(res["error"], res.get("metadata"))
             return res
         time.sleep(10)
     raise TimeoutError(f"Timed out waiting for Agent Engine LRO: {op_name}")
@@ -73,18 +85,17 @@ def deploy_agent_engine(
     image_uri: str,
     service_account: str,
     env_vars: dict[str, str],
+    max_attempts: int = 3,
+    retry_delay_sec: int = 45,
 ) -> str:
-    """Create or update a container-backed Vertex AI Agent Engine (`agent_runtime`)."""
-    token = _get_access_token()
-    base = f"https://{region}-aiplatform.googleapis.com/v1beta1/projects/{project}/locations/{region}"
+    """Create or update a container-backed Vertex AI Agent Engine (`agent_runtime`).
 
-    # Check if a ReasoningEngine with this displayName already exists
-    listed = _api_request("GET", f"{base}/reasoningEngines", token)
-    existing_name: str | None = None
-    for eng in listed.get("reasoningEngines") or []:
-        if eng.get("displayName") == display_name:
-            existing_name = str(eng["name"])
-            break
+    Retries boundedly on LRO `code=13` (INTERNAL), which commonly occurs on a brand-new
+    GCP project's very first `CreateReasoningEngine` call while GCP lazily materializes
+    `service-<PROJECT_NUM>@gcp-sa-aiplatform-re.iam.gserviceaccount.com` and propagates
+    `roles/aiplatform.reasoningEngineServiceAgent` + Artifact Registry / actAs IAM.
+    """
+    base = f"https://{region}-aiplatform.googleapis.com/v1beta1/projects/{project}/locations/{region}"
 
     # Agent Runtime reserves GOOGLE_CLOUD_PROJECT (injected automatically by platform)
     filtered_env = [
@@ -112,25 +123,47 @@ def deploy_agent_engine(
         },
     }
 
-    if existing_name:
-        op = _api_request(
-            "PATCH",
-            (
-                f"https://{region}-aiplatform.googleapis.com/v1beta1/{existing_name}"
-                "?updateMask=spec.container_spec,spec.deployment_spec,spec.agent_framework"
-            ),
-            token,
-            spec_body,
-        )
-        done = _wait_lro(region, str(op["name"]), token)
-        return str((done.get("response") or {}).get("name") or existing_name)
+    for attempt in range(1, max(1, max_attempts) + 1):
+        token = _get_access_token()
+        # Re-check if a ReasoningEngine with this displayName already exists on each attempt
+        listed = _api_request("GET", f"{base}/reasoningEngines", token)
+        existing_name: str | None = None
+        for eng in listed.get("reasoningEngines") or []:
+            if eng.get("displayName") == display_name:
+                existing_name = str(eng["name"])
+                break
 
-    op = _api_request("POST", f"{base}/reasoningEngines", token, spec_body)
-    done = _wait_lro(region, str(op["name"]), token)
-    resource_name = str((done.get("response") or {}).get("name") or "")
-    if not resource_name:
-        resource_name = str(op["name"]).partition("/operations/")[0]
-    return resource_name
+        try:
+            if existing_name:
+                op = _api_request(
+                    "PATCH",
+                    (
+                        f"https://{region}-aiplatform.googleapis.com/v1beta1/{existing_name}"
+                        "?updateMask=spec.container_spec,spec.deployment_spec,spec.agent_framework"
+                    ),
+                    token,
+                    spec_body,
+                )
+                done = _wait_lro(region, str(op["name"]), token)
+                return str((done.get("response") or {}).get("name") or existing_name)
+
+            op = _api_request("POST", f"{base}/reasoningEngines", token, spec_body)
+            done = _wait_lro(region, str(op["name"]), token)
+            resource_name = str((done.get("response") or {}).get("name") or "")
+            if not resource_name:
+                resource_name = str(op["name"]).partition("/operations/")[0]
+            return resource_name
+        except _AgentEngineLroError as exc:
+            if exc.code == 13 and attempt < max_attempts:
+                print(
+                    f"[WARN] Agent Engine LRO attempt {attempt}/{max_attempts} failed with code=13 "
+                    f"(often brand-new project service-agent IAM propagation); retrying in {retry_delay_sec}s...",
+                    file=sys.stderr,
+                )
+                time.sleep(retry_delay_sec)
+                continue
+            raise
+    raise RuntimeError("Unreachable: Agent Engine deployment exhausted retry attempts")
 
 
 def main() -> int:
