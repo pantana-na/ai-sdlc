@@ -525,3 +525,6 @@ def test_iap_jwk_services_bundle_pyjwt_and_cryptography() -> None:
             for line in text.splitlines():
                 if "pyjwt" in line.lower() and (">" in line or "<" in line):
                     assert '"' in line or "'" in line, f"Unquoted version specifier in {rel}: {line}"
+    tf_text = (root / "terraform/main.tf").read_text(encoding="utf-8")
+    assert 'name  = "IAP_AUDIENCE"' in tf_text
+    assert "/projects/${data.google_project.current.number}/locations/${var.gcp_region}/services/${var.hitl_service_name}-ui" in tf_text

@@ -384,6 +384,10 @@ resource "google_cloud_run_v2_service" "hitl_approval_ui" {
         value = google_spanner_database.sdlc_graph_db[0].name
       }
       env {
+        name  = "IAP_AUDIENCE"
+        value = "/projects/${data.google_project.current.number}/locations/${var.gcp_region}/services/${var.hitl_service_name}-ui"
+      }
+      env {
         name = "HITL_HMAC_SECRET"
         value_source {
           secret_key_ref {
