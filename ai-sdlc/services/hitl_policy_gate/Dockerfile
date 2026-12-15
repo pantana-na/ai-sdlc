@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir \
     uvicorn==0.55.0 \
     pydantic==2.14.4 \
     cryptography==51.0.0 \
+    "PyJWT>=2.10.0" \
     google-cloud-spanner \
     google-auth \
     requests \

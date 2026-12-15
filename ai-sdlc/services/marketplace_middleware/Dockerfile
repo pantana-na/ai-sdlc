@@ -15,6 +15,7 @@ RUN pip install --no-cache-dir \
     pydantic==2.14.4 \
     pyyaml==6.0.4 \
     cryptography==51.0.0 \
+    "PyJWT>=2.10.0" \
     httpx==0.29.0 \
     google-cloud-spanner \
     google-cloud-storage \
