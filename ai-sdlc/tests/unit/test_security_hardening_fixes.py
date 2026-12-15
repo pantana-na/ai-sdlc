@@ -507,3 +507,21 @@ def test_codemender_text_parser_ignores_debug_lines_and_parses_saved_findings() 
     assert parsed[0]["severity"] == "CRITICAL"
     assert parsed[1]["id"] == "2c3c251a"
     assert parsed[1]["severity"] == "MEDIUM"
+
+
+def test_iap_jwk_services_bundle_pyjwt_and_cryptography() -> None:
+    """Services verifying Google IAP JWK certs (`public_key-jwk`) must install PyJWT + cryptography."""
+    root = Path(__file__).resolve().parents[2]
+    for rel in (
+        "services/hitl_policy_gate/Dockerfile",
+        "services/marketplace_middleware/Dockerfile",
+        "pyproject.toml",
+    ):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert "pyjwt" in text.lower(), f"{rel} missing PyJWT for IAP JWK verification"
+        assert "cryptography" in text.lower(), f"{rel} missing cryptography for ES256 IAP JWT verification"
+        if rel.endswith("Dockerfile"):
+            # Ensure shell redirection operators (`>=`) are quoted in RUN pip install lines
+            for line in text.splitlines():
+                if "pyjwt" in line.lower() and (">" in line or "<" in line):
+                    assert '"' in line or "'" in line, f"Unquoted version specifier in {rel}: {line}"
